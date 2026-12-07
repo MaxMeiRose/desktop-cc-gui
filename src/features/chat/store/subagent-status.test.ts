@@ -73,6 +73,27 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("keeps a completed local task turn when an older history page resolves late", async () => {
+  vi.spyOn(ipc, "listPlanReviews").mockResolvedValue([]);
+  const prompt: Message = { seq: 1, role: "user", text: "New prompt", ts: "2026-12-02T00:00:00Z" };
+  const reply: Message = { seq: 2, role: "assistant", text: "New reply", ts: "2026-12-02T00:00:01Z" };
+  const older: Message = { seq: 5, role: "assistant", text: "Older reply", ts: "2026-12-01T00:00:00Z" };
+  const { store, actions, loadHistoryPage } = setup([prompt]);
+  const session = store.getState().bySession[KEY];
+  store.setState({ bySession: { [KEY]: { ...session, liveHistoryPending: true, streaming: true } } });
+  const request = Promise.withResolvers<SessionPage>();
+  loadHistoryPage.mockReturnValueOnce(request.promise);
+  const selected = actions.selectSession(TAB.engine, TAB.sessionId, TAB.workspacePath);
+  expect(loadHistoryPage).toHaveBeenCalledOnce();
+  store.setState((state) => ({ bySession: { [KEY]: {
+    ...state.bySession[KEY], streaming: false, messages: [prompt, reply],
+  } } }));
+  request.resolve(page([older]));
+  await selected;
+  expect(store.getState().bySession[KEY].messages.map((item) => [item.seq, item.text]))
+    .toEqual([[5, "Older reply"], [6, "New prompt"], [7, "New reply"]]);
+});
+
 describe("refreshSubagentStatus", () => {
   it.each(["no session", "no tab", "streaming", "streaming flag", "no delegation"])(
     "does not read history with %s",

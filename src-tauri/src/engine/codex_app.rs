@@ -109,12 +109,13 @@ enum Handled {
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
+    restricted_task: bool,
     /// Item id whose text already streamed as deltas. A completed
     /// `agentMessage` repeats that text in full, and a `message` row appends as
     /// a settled snapshot (the UI collapses the live row first), so replaying
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
-    streamed_reasoning: Option<String>,
+    streamed_reasoning: HashMap<String, ReasoningStream>,
     /// Turn id from the `turn/start` reply — the handle `turn/interrupt` needs.
     turn_id: Option<String>,
     /// The thread this run drives, set once `thread/start`/`thread/resume`
@@ -408,6 +409,42 @@ fn is_foreign_thread(view: &TurnView, params: &Value) -> bool {
         .is_some_and(|thread_id| thread_id != own)
 }
 
+#[derive(Default)]
+struct ReasoningStream {
+    parts: HashMap<(bool, u64), String>,
+    last_part: Option<(bool, u64)>,
+}
+
+impl ReasoningStream {
+    fn push(&mut self, part: (bool, u64), delta: &str) -> String {
+        self.parts.entry(part).or_default().push_str(delta);
+        let separator = if self.last_part.is_some_and(|last| last != part) { "\n\n" } else { "" };
+        self.last_part = Some(part);
+        format!("{separator}{delta}")
+    }
+
+    fn complete(mut self, item: &Value) -> String {
+        let mut remainder = String::new();
+        for (summary, key) in [(true, "summary"), (false, "content")] {
+            let Some(parts) = item.get(key).and_then(Value::as_array) else { continue };
+            for (index, value) in parts.iter().enumerate() {
+                let Some(text) = value.as_str().or_else(|| value.get("text").and_then(Value::as_str)) else { continue };
+                if text.trim().is_empty() { continue; }
+                let part = (summary, index as u64);
+                let suffix = self.parts.get(&part).and_then(|sent| text.strip_prefix(sent.as_str()));
+                let extra = suffix.unwrap_or(text);
+                if extra.is_empty() { continue; }
+                if self.last_part.is_some() && (self.last_part != Some(part) || suffix.is_none()) {
+                    remainder.push_str("\n\n");
+                }
+                remainder.push_str(extra);
+                self.last_part = Some(part);
+            }
+        }
+        remainder
+    }
+}
+
 /// A notification: no reply is expected, so anything unknown is ignorable.
 fn handle_notification(
     core: &TurnCore,
@@ -436,10 +473,12 @@ fn handle_notification(
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
-                    if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
-                        view.streamed_reasoning = Some(item_id.to_string());
-                    }
-                    core.dispatch_event(state, EngineEvent::Thinking(delta.to_string()));
+                    let summary = method == "item/reasoning/summaryTextDelta";
+                    let index_field = if summary { "summaryIndex" } else { "contentIndex" };
+                    let part = (summary, params.get(index_field).and_then(Value::as_u64).unwrap_or(0));
+                    let item_id = params.get("itemId").and_then(Value::as_str).unwrap_or("");
+                    let text = view.streamed_reasoning.entry(item_id.to_owned()).or_default().push(part, delta);
+                    core.dispatch_event(state, EngineEvent::Thinking(text));
                 }
             }
         }
@@ -482,7 +521,7 @@ fn handle_notification(
                 }
             }
         }
-        "thread/started" => {
+        "thread/started" if !core.run_id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX) => {
             if let Some(thread_id) = params.pointer("/thread/id").and_then(Value::as_str) {
                 core.dispatch_event(state, EngineEvent::SessionId(thread_id.to_string()));
             }
@@ -660,24 +699,10 @@ fn handle_item(
             );
         }
         "reasoning" => {
-            if !completed || view.streamed_reasoning.as_deref() == item_id {
+            if !completed {
                 return;
             }
-            // Both arrays are optional, and often only one is populated: the
-            // summary is the model's rendering, the content the raw trace.
-            let mut parts: Vec<String> = Vec::new();
-            for key in ["summary", "content"] {
-                if let Some(entries) = item.get(key).and_then(Value::as_array) {
-                    parts.extend(
-                        entries
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .filter(|part| !part.trim().is_empty()),
-                    );
-                }
-            }
-            let text = parts.join("\n");
+            let text = view.streamed_reasoning.remove(item_id.unwrap_or_default()).unwrap_or_default().complete(item);
             if !text.is_empty() {
                 core.dispatch_event(state, EngineEvent::Thinking(text));
             }
@@ -688,12 +713,12 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["aggregatedOutput", "exitCode"]))),
+                    tool_result_patch_with_id(name, Some(&pick(item, &["aggregatedOutput", "exitCode"])), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["command", "cwd"]))),
+                    tool_call_message_with_id(name, Some(&pick(item, &["command", "cwd"])), item_id),
                 );
             }
         }
@@ -728,12 +753,12 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["result", "error", "status"]))),
+                    tool_result_patch_with_id(name, Some(&pick(item, &["result", "error", "status"])), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["server", "tool", "arguments"]))),
+                    tool_call_message_with_id(name, Some(&pick(item, &["server", "tool", "arguments"])), item_id),
                 );
             }
         }
@@ -746,12 +771,12 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(name, Some(&pick(item, &["success", "contentItems"]))),
+                    tool_result_patch_with_id(name, Some(&pick(item, &["success", "contentItems"])), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message(name, Some(&pick(item, &["namespace", "tool", "arguments"]))),
+                    tool_call_message_with_id(name, Some(&pick(item, &["namespace", "tool", "arguments"])), item_id),
                 );
             }
         }
@@ -759,12 +784,12 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch("web_search", Some(&pick(item, &["results"]))),
+                    tool_result_patch_with_id("web_search", Some(&pick(item, &["results"])), item_id),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("web_search", Some(&pick(item, &["query", "action"]))),
+                    tool_call_message_with_id("web_search", Some(&pick(item, &["query", "action"])), item_id),
                 );
             }
         }
@@ -772,15 +797,16 @@ fn handle_item(
             if completed {
                 core.dispatch_event(
                     state,
-                    tool_result_patch(
+                    tool_result_patch_with_id(
                         "image_generation",
                         Some(&pick(item, &["status", "savedPath", "failure"])),
+                        item_id,
                     ),
                 );
             } else {
                 core.dispatch_event(
                     state,
-                    tool_call_message("image_generation", Some(&pick(item, &["revisedPrompt"]))),
+                    tool_call_message_with_id("image_generation", Some(&pick(item, &["revisedPrompt"])), item_id),
                 );
             }
         }
@@ -1579,9 +1605,11 @@ pub(super) async fn run_app_server_turn(
     built: BuiltCommand,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
+    restricted_task: bool,
 ) {
     let mut state = TurnState::new(req.session_id.clone());
     let mut view = TurnView::default();
+    view.restricted_task = restricted_task;
     view.plan_mode = req.permission.as_deref() == Some("plan");
     view.workspace = req.workspace.to_string_lossy().into_owned();
     let preassigned_session_id = req.session_id.clone();
@@ -1708,7 +1736,11 @@ async fn drive(
                 .map_err(|_| "Cannot verify isolated Codex home")?,
         );
     }
-    let mut spawned = spawn_app_server(command, &req.workspace)?;
+    let mut spawned = if core.run_id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX) {
+        open_task_server(command, req, killed).await?
+    } else {
+        spawn_app_server(command, &req.workspace)?
+    };
     view.exit_unconfirmed = true;
     // The answer command writes a parked question's response on this same pipe,
     // so the registry gets the writer from the first frame on.
@@ -1722,6 +1754,101 @@ async fn drive(
         Ok(()) => Ok(()),
         Err(error) => Err(terminal_message(error, &spawned.stderr_buf)),
     }
+}
+
+async fn task_rpc(
+    server: &mut AppServer,
+    method: &str,
+    params: Value,
+    killed: &AtomicBool,
+) -> Result<Value, String> {
+    let key = server.request(method, params).await?;
+    server.pump(method, Expect::Reply(&key), Instant::now() + RPC_HANDSHAKE_TIMEOUT,
+        killed, None, &mut |_| Handled::Ignore)
+        .await?.ok_or_else(|| "TASK_CODEX_POLICY_UNVERIFIED".into())
+}
+
+fn task_mcp_servers(response: &Value) -> Result<Vec<String>, String> {
+    let config = &response["config"];
+    if config.pointer("/features/hooks") != Some(&json!(false))
+        || config.pointer("/features/plugins") != Some(&json!(false))
+        || config["notify"] != json!([]) || config["allow_login_shell"] != json!(false)
+        || config["web_search"] != json!("disabled")
+    {
+        return Err("TASK_CODEX_POLICY_UNVERIFIED".into());
+    }
+    let layers = response["layers"].as_array().ok_or("TASK_CODEX_POLICY_UNVERIFIED")?;
+    for layer in layers {
+        match layer.pointer("/name/type").and_then(Value::as_str) {
+            Some("sessionFlags") => {}
+            Some("system" | "user") => {
+                let file = layer.pointer("/name/file").and_then(Value::as_str)
+                    .ok_or("TASK_CODEX_POLICY_UNVERIFIED")?;
+                if !codex_read_only::no_exec_policy(Path::new(file)) {
+                    return Err("TASK_CODEX_POLICY_UNVERIFIED".into());
+                }
+            }
+            _ if layer["disabledReason"].is_string() => {}
+            _ => return Err("TASK_CODEX_POLICY_UNVERIFIED".into()),
+        }
+    }
+    let servers = config["mcp_servers"].as_object().ok_or("TASK_CODEX_POLICY_UNVERIFIED")?;
+    Ok(servers.iter().filter(|(_, config)| config["enabled"] != json!(false))
+        .map(|(name, _)| name.clone()).collect())
+}
+
+async fn open_task_server(command: &mut Command, req: &SendRequest, killed: &AtomicBool) -> Result<SpawnedCodex, String> {
+    for flag in [
+        "features.hooks=false", "features.plugins=false", "notify=[]", "allow_login_shell=false",
+        "web_search=\"disabled\"", "project_root_markers=[]",
+        "sandbox_workspace_write.writable_roots=[]", "sandbox_workspace_write.network_access=false",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
+    ] {
+        command.args(["-c", flag]);
+    }
+    let workspace = toml::Value::String(req.workspace.to_string_lossy().into_owned());
+    command.args(["-c", &format!("projects={{ {workspace} = {{ trust_level = \"untrusted\" }} }}")]);
+    for attempt in 0..2 {
+        let mut spawned = spawn_app_server(command, &req.workspace)?;
+        let servers = async {
+            task_rpc(&mut spawned.server, "initialize", initialize_params(true), killed).await?;
+            let requirements = task_rpc(&mut spawned.server, "configRequirements/read", json!({}), killed).await?;
+            if requirements.get("requirements") != Some(&Value::Null) {
+                return Err("TASK_CODEX_POLICY_UNVERIFIED".into());
+            }
+            let response = task_rpc(&mut spawned.server, "config/read",
+                json!({"cwd": req.workspace.to_string_lossy(), "includeLayers": true}), killed).await?;
+            task_mcp_servers(&response)
+        }.await;
+        if matches!(&servers, Ok(names) if names.is_empty()) {
+            return Ok(spawned);
+        }
+        teardown(&mut spawned.child).await;
+        let servers = servers?;
+        if attempt > 0 {
+            break;
+        }
+        for name in servers {
+            if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+                return Err("TASK_CODEX_MCP_ISOLATION_FAILED".into());
+            }
+            command.args(["-c", &format!("mcp_servers.{name}.enabled=false")]);
+        }
+    }
+    Err("TASK_CODEX_MCP_ISOLATION_FAILED".into())
+}
+
+fn check_task_sandbox(response: &Value, allow_write: bool) -> Result<Value, String> {
+    let sandbox = &response["sandbox"];
+    let expected = if allow_write { "workspaceWrite" } else { "readOnly" };
+    if response["approvalPolicy"] != json!("never") || sandbox["type"] != json!(expected)
+        || sandbox["networkAccess"] != json!(false)
+        || (allow_write && (sandbox["writableRoots"] != json!([])
+            || sandbox["excludeTmpdirEnvVar"] != json!(true) || sandbox["excludeSlashTmp"] != json!(true)))
+    {
+        return Err("TASK_CODEX_SANDBOX_UNAVAILABLE".into());
+    }
+    Ok(sandbox.clone())
 }
 
 /// `initialize` → thread → turn, projecting everything through `route`.
@@ -1797,6 +1924,7 @@ async fn handshake_and_start(
     decision: Option<&DecisionCheck>,
     ack_timeout: Option<Duration>,
 ) -> Result<Option<TurnStarted>, String> {
+    let managed = core.run_id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX);
     let deadline = Instant::now() + RPC_HANDSHAKE_TIMEOUT;
     // collaborationMode and the plan items are EXPERIMENTAL in the 0.154.0
     // schema: the client must opt into the experimental API to negotiate
@@ -1808,10 +1936,11 @@ async fn handshake_and_start(
         || codex_read_only::requested(req)
         || decision.is_some()
         || req.permission.as_deref() == Some("plan");
+    let initialized = if managed { None } else {
     let key = server
         .request("initialize", initialize_params(experimental))
         .await?;
-    let initialized = server
+    Some(server
         .pump(
             "initialize",
             Expect::Reply(&key),
@@ -1821,9 +1950,10 @@ async fn handshake_and_start(
             &mut |value| route(core, state, view, value),
         )
         .await?
-        .ok_or_else(|| "the codex app-server ended before initialize was answered".to_string())?;
+        .ok_or_else(|| "the codex app-server ended before initialize was answered".to_string())?)
+    };
     if codex_read_only::requested(req) {
-        codex_read_only::validate_version(&initialized)?;
+        codex_read_only::validate_version(initialized.as_ref().ok_or("Missing Codex initialization")?)?;
         for (method, params) in [
             ("configRequirements/read", json!({})),
             (
@@ -1909,12 +2039,21 @@ async fn handshake_and_start(
     if codex_read_only::requested(req) {
         codex_read_only::validate_thread(&result)?;
     }
+    let task_sandbox = view.restricted_task
+        .then(|| check_task_sandbox(&result, req.permission.as_deref() == Some("auto")))
+        .transpose()?;
     let thread_id = result
         .pointer("/thread/id")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| req.session_id.clone())
         .ok_or_else(|| format!("{method} returned no thread id"))?;
+    if core.run_id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX) {
+        let db = core.db.as_ref().ok_or("TASK_STORAGE_ERROR")?;
+        if !crate::local_tasks::state::bind(db, &core.run_id, &thread_id)? {
+            return Err("STALE_TASK_RUN".into());
+        }
+    }
     view.thread_id = Some(thread_id.clone());
     core.dispatch_event(state, EngineEvent::SessionId(thread_id.clone()));
     // The request side of the response check: what this client asked for,
@@ -1970,6 +2109,10 @@ async fn handshake_and_start(
     if codex_read_only::requested(req) {
         turn_params["approvalPolicy"] = json!("never");
         turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+    }
+    if let Some(sandbox) = task_sandbox {
+        turn_params["approvalPolicy"] = json!("never");
+        turn_params["sandboxPolicy"] = sandbox;
     }
     if let Some(check) = decision {
         // Approve → one execution turn (mode "default"); RequestChanges → a
@@ -2220,6 +2363,7 @@ pub(crate) async fn run_plan_decision(
     };
     {
         let mut map = state.processes.0.lock().map_err(|e| e.to_string())?;
+        crate::local_tasks::state::reject_unscoped(&state.db, Some("codex"), &thread_id)?;
         state.processes.ensure_session_not_editing(Some(&thread_id))?;
         if super::registry::active_run_count(&map) >= super::MAX_CONCURRENT_RUNS {
             return Err(format!(
@@ -2433,6 +2577,22 @@ mod tests {
     use crate::event_sink::{Emit, EventSink};
     use std::collections::HashMap;
 
+    #[test]
+    fn reasoning_completion_keeps_missing_sections_without_repeating_the_stream() {
+        let mut streamed = ReasoningStream::default();
+        assert_eq!(streamed.push((true, 0), "先读取"), "先读取");
+        assert_eq!(streamed.push((true, 0), "文件"), "文件");
+        assert_eq!(
+            streamed.complete(&json!({"summary": ["先读取文件并检查", "再执行测试"], "content": []})),
+            "并检查\n\n再执行测试",
+        );
+
+        let mut sections = ReasoningStream::default();
+        assert_eq!(sections.push((true, 0), "第一段"), "第一段");
+        assert_eq!(sections.push((true, 1), "第二段"), "\n\n第二段");
+        assert!(sections.complete(&json!({"summary": ["第一段", "第二段"]})).is_empty());
+    }
+
     /// Test emitter collecting flushed event JSON for assertions.
     struct CollectingEmitter(Mutex<Vec<String>>);
 
@@ -2636,6 +2796,7 @@ mod tests {
             built,
             killed,
             virtual_pid,
+            false,
         ));
         let child_pid = timeout(Duration::from_secs(3), async {
             loop {

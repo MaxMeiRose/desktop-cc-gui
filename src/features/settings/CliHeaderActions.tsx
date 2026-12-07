@@ -10,8 +10,7 @@ import type { CliVersionStatus } from "@/lib/ipc";
 import { openExternal } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { ENGINE_DOCS_URLS, type EngineId } from "./providers";
-import { CliUpdateDialog } from "./CliUpdateDialog";
-import { useCliUpdateFlow } from "./useCliUpdateFlow";
+import { beginCliUpdate } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
 /**
@@ -29,7 +28,6 @@ import { useCliVersionStatus } from "./useCliVersionStatus";
 export function CliHeaderActions({ engine }: { engine: EngineId }) {
   const { t } = useTranslation();
   const { status, loading, error, updating, refresh } = useCliVersionStatus(engine);
-  const updateFlow = useCliUpdateFlow(engine);
   // Store-driven: the probe also runs on mount, and the button should read as
   // busy whenever one is in flight, whoever started it.
   const refreshFeedback = useRunningFeedback(loading || updating);
@@ -65,10 +63,9 @@ export function CliHeaderActions({ engine }: { engine: EngineId }) {
           status={status}
           loading={loading}
           updating={updating}
-          onBegin={() => void updateFlow.begin()}
+          onBegin={() => void beginCliUpdate(engine)}
         />
       </span>
-      <CliUpdateDialog engine={engine} flow={updateFlow} />
     </div>
   );
 }

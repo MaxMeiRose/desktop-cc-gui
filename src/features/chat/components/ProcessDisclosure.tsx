@@ -264,11 +264,11 @@ function expansionTransition(
   overridden: boolean,
   thinkingAutoCollapse: boolean,
 ): { expanded: boolean; overridden: boolean } {
-  if (next.auto && !prev.auto) {
+  if (next.auto && !prev.auto && !overridden) {
     // Became the latest row: open it and hand control back to automation.
     return { expanded: true, overridden: false };
   }
-  if (next.thinking && !prev.thinking && !overridden && !next.answered) {
+  if (next.auto && next.thinking && !prev.thinking && !overridden && !next.answered) {
     // Thinking resumed inside a still-running run (extended reasoning
     // between tool calls): show it again, unless answer text after this run
     // already marked the run as finished.

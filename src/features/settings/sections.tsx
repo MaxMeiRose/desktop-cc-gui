@@ -45,6 +45,7 @@ import { PluginTranslationSection } from "./PluginTranslationSection";
 import { ENGINE_IDS, type EngineId } from "./providers";
 import { builtinSearchEntries } from "./builtin-search";
 import { registerSettingsSearchEntries } from "./settings-search";
+import { supportsLocalTasks } from "@/features/chat/local-tasks/store";
 
 /**
  * Builtin settings sections, registered through the same extension-point
@@ -180,6 +181,9 @@ const LazyMcpSection = lazySection(() =>
     default: module.McpSection,
   })),
 );
+const LazyLocalTaskMcpSection = lazySection(() =>
+  import("./LocalTaskMcpSection").then((module) => ({ default: module.LocalTaskMcpSection })),
+);
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
 // const LazyComputerUseSection = lazySection(() =>
 //   import("./ComputerUseSection").then((module) => ({
@@ -214,6 +218,17 @@ settingsRegistry.register({
   order: 3,
   component: McpServerSection,
 });
+if (supportsLocalTasks) {
+  settingsRegistry.register({
+    id: "localTaskMcp",
+    key: "localTaskMcp",
+    label: () => i18n.t("settings.localTaskMcp"),
+    icon: Plug,
+    group: "capabilities",
+    order: 2,
+    component: LazyLocalTaskMcpSection,
+  });
+}
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
 // settingsRegistry.register({
 //   id: "computerUse",

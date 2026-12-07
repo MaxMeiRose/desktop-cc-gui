@@ -19,20 +19,22 @@ export function filterEngineOptions(
   engines: EngineInfo[],
   allowedEngines: string[] | null,
   t: (key: string) => string,
+  updating: readonly string[] = [],
 ): EngineOption[] {
   const allowed = allowedEngines === null ? null : new Set(allowedEngines);
   return engines.flatMap((e) => {
     if (!e.enabled) return [];
     if (allowed && !allowed.has(e.id)) return [];
     const delegated = allowed !== null;
-    if (!delegated && !e.available) return [];
+    const busy = !delegated && updating.includes(e.id);
+    if (!delegated && !e.available && !busy) return [];
     return [
       {
         id: e.id,
         label: t(`settings.engines.${e.id}`),
         available: delegated || e.available,
-        disabled: false,
-        disabledReason: t("chat.engineNotInstalled"),
+        disabled: busy,
+        disabledReason: t(busy ? "chat.engineUpdating" : "chat.engineNotInstalled"),
       },
     ];
   });
@@ -55,6 +57,7 @@ export function workspaceEngineOptions(
   engines: EngineInfo[],
   workspacePath: string,
   t: (key: string) => string,
+  updating?: readonly string[],
 ): EngineOption[] {
-  return filterEngineOptions(engines, workspaceAllowedEngines(workspacePath), t);
+  return filterEngineOptions(engines, workspaceAllowedEngines(workspacePath), t, updating);
 }

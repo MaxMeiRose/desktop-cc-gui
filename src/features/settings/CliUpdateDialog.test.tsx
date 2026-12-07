@@ -2,6 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useChatStore } from "@/features/chat/store";
+import { useTerminalStore } from "@/features/terminal/store";
 import i18n from "@/lib/i18n";
 import type { CliUpdatePlan } from "@/lib/ipc";
 import { CliUpdateDialog } from "./CliUpdateDialog";
@@ -66,6 +68,10 @@ afterEach(async () => {
   if (root) await act(async () => root!.unmount());
   root = null;
   container.remove();
+  const { active, openTabs, focusTab } = useChatStore.getInitialState();
+  useChatStore.setState({ active, openTabs, focusTab });
+  const { activeByWorkspace, open, tabsByWorkspace } = useTerminalStore.getInitialState();
+  useTerminalStore.setState({ activeByWorkspace, open, tabsByWorkspace });
 });
 
 describe("CliUpdateDialog terminal installs", () => {
@@ -76,13 +82,33 @@ describe("CliUpdateDialog terminal installs", () => {
     expect(text()).toContain(i18n.t("settings.cliUpdateRunInTerminal"));
   });
 
-  it("once started, says so and offers the way to the terminal", async () => {
-    await render(flow({ status: "terminal" }));
+  it("returns to the original install terminal after switching workspaces", async () => {
+    const original = { engine: "claude", sessionId: "original", workspacePath: "/original" };
+    const other = { engine: "codex", sessionId: "other", workspacePath: "/other" };
+    const target = { workspacePath: original.workspacePath, terminalId: "installer" };
+    const focusTab = vi.fn();
+    useChatStore.setState({ active: other, openTabs: [original, other], focusTab });
+    useTerminalStore.setState({
+      open: false,
+      tabsByWorkspace: { [target.workspacePath]: [{ id: "interactive" }, { id: target.terminalId }] },
+      activeByWorkspace: { [target.workspacePath]: "interactive" },
+    });
+    const value = flow({ status: "terminal", terminal: target });
+    await render(value);
     expect(text()).toContain(i18n.t("settings.cliUpdateInTerminal"));
-    expect(text()).toContain(i18n.t("settings.cliUpdateGoToTerminal"));
     // Output lives in the terminal tab: no in-app log box.
     expect(container.ownerDocument.querySelector("pre.max-h-56")).toBeNull();
     expect(text()).not.toContain(i18n.t("settings.cliUpdateWaitingOutput"));
+
+    const openTerminal = [...document.querySelectorAll("button")].find((button) => (
+      button.textContent === i18n.t("settings.cliUpdateGoToTerminal")
+    ));
+    expect(openTerminal).toBeDefined();
+    await act(async () => { openTerminal?.click(); });
+    expect(focusTab).toHaveBeenCalledExactlyOnceWith(original.engine, original.sessionId, original.workspacePath);
+    expect(useTerminalStore.getState().activeByWorkspace[target.workspacePath]).toBe(target.terminalId);
+    expect(useTerminalStore.getState().open).toBe(true);
+    expect(value.close).toHaveBeenCalledOnce();
   });
 
   it("renders the no-workspace notice from i18n", async () => {

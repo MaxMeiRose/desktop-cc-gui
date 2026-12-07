@@ -1030,8 +1030,7 @@ fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
 
 // ==================== OpenCode ====================
 
-/// Codex rollout lines: {timestamp, type, payload}. Messages are
-/// response_item payloads of type "message".
+/// Codex rollout lines: {timestamp, type, payload}.
 fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
     let line_type = type_str(value);
     let ts = ts_string(value, &["timestamp"]);
@@ -1042,9 +1041,15 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             };
             // Reasoning items persist the visible summary; encrypted
             // content is skipped.
-            if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
+            let kind = type_str(payload);
+            if kind == "reasoning" {
                 let text = match payload.get("summary") {
-                    Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .filter_map(|part| part.as_str().or_else(|| part.get("text").and_then(Value::as_str)))
+                        .filter(|text| !text.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
                     _ => String::new(),
                 };
                 return if text.trim().is_empty() {
@@ -1053,7 +1058,29 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
                     vec![LineRow::new("thinking", text, ts)]
                 };
             }
-            if payload.get("type").and_then(Value::as_str) != Some("message") {
+            if matches!(kind, "function_call" | "custom_tool_call") {
+                let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let args = payload
+                    .get(if kind == "function_call" { "arguments" } else { "input" })
+                    .and_then(crate::engine::parse_tool_args_value);
+                return vec![LineRow {
+                    path: args.as_ref().and_then(crate::engine::tool_path_arg),
+                    args,
+                    tool_call_id: payload.get("call_id").and_then(Value::as_str).map(str::to_owned),
+                    ..LineRow::new("tool", name.to_owned(), ts)
+                }];
+            }
+            if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+                let Some(call_id) = payload.get("call_id").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                return vec![LineRow {
+                    tool_call_id: Some(call_id.to_owned()),
+                    result: payload.get("output").filter(|output| !output.is_null()).cloned(),
+                    ..LineRow::new("__tool_result__", String::new(), ts)
+                }];
+            }
+            if kind != "message" {
                 return Vec::new();
             }
             let role = payload
@@ -3307,7 +3334,7 @@ mod tests {
         let rows = extract_codex_line(&line, ImageMode::Collect);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, "thinking");
-        assert_eq!(rows[0].text, "plan step one\nplan step two");
+        assert_eq!(rows[0].text, "plan step one\n\nplan step two");
 
         // Encrypted reasoning carries no visible summary -> no row.
         let encrypted: Value = serde_json::json!({
@@ -3316,6 +3343,31 @@ mod tests {
             "payload": {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "hidden"}]}
         });
         assert!(extract_codex_line(&encrypted, ImageMode::Collect).is_empty());
+    }
+
+    #[test]
+    fn codex_saved_tool_calls_keep_arguments_and_match_results_by_call_id() {
+        let frames = [
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"first",
+                               "arguments":"{\"cmd\":\"one\"}"}),
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":"second",
+                               "arguments":"{\"cmd\":\"two\"}"}),
+            serde_json::json!({"type":"function_call_output", "call_id":"first", "output":"first output"}),
+            serde_json::json!({"type":"function_call_output", "call_id":"second", "output":{"text":"second output"}}),
+            serde_json::json!({"type":"custom_tool_call", "name":"apply_patch", "call_id":"patch", "input":"patch text"}),
+            serde_json::json!({"type":"custom_tool_call_output", "call_id":"patch", "output":"changed"}),
+        ];
+        let rows = frames.into_iter().flat_map(|payload| extract_codex_line(
+            &serde_json::json!({"type":"response_item", "payload":payload}), ImageMode::Collect,
+        )).collect();
+        let messages = fold_rows(rows).messages;
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|message| message.role == "tool"));
+        assert_eq!(messages[0].args, Some(serde_json::json!({"cmd":"one"})));
+        assert_eq!(messages[0].result, Some(serde_json::json!("first output")));
+        assert_eq!(messages[1].result, Some(serde_json::json!({"text":"second output"})));
+        assert_eq!(messages[2].args, Some(serde_json::json!("patch text")));
+        assert_eq!(messages[2].result, Some(serde_json::json!("changed")));
     }
     #[test]
     fn kimi_prompt_row_recovers_image_paths() {

@@ -42,6 +42,7 @@ import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { useAnchorRailScroll } from "./use-anchor-rail-scroll";
 import { useLoadEarlier } from "./use-load-earlier";
 import { stripAgentBlock } from "./agent-block";
+import { assistantVisibleText } from "./assistant-visible-text";
 import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
@@ -649,7 +650,10 @@ export const MessageRow = memo(function MessageRow({
   // previous commit overran the frame budget (fast streams need the frames
   // for the reveal more than they need an extra parse).
   const parseMs = useLiveParseInterval(message.live === true, message.text.length);
-  const text = useThrottled(message.text, parseMs);
+  const throttledText = useThrottled(message.text, parseMs);
+  const text = useMemo(() => message.role === "assistant"
+    ? assistantVisibleText(throttledText, message.live === true)
+    : throttledText, [message.role, message.live, throttledText]);
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const scoped = useScopedSession();
@@ -719,7 +723,7 @@ export const MessageRow = memo(function MessageRow({
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
-          text={message.text}
+          text={text}
           live={messageLive}
           showFork={showFork}
           forkUnavailable={forkUnavailable}
@@ -1035,7 +1039,6 @@ export const MessageTimeline = memo(function MessageTimeline({
     for (const key of collectToolKeys(rows)) seenTools.add(key);
     setPrimed(true);
   }
-  // Key of the last process row — the one that stays expanded by default.
   const lastProcessKey = useMemo(() => {
     for (let i = rows.length - 1; i >= 0; i--) {
       if (rows[i].kind === "process") return rowKey(rows[i]);
@@ -1344,8 +1347,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                     turnLive={turnLive}
                     turnStartSeq={turnStartSeq}
                     autoExpand={
-                      rowKey(rows[item.index]) === lastProcessKey ||
-                      item.index === currentSearchRow
+                      !thinkingAutoCollapse && rowKey(rows[item.index]) === lastProcessKey
                     }
                     answered={processAnswered[item.index]}
                     thinkingAutoCollapse={thinkingAutoCollapse}

@@ -2,11 +2,16 @@ import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import X from "lucide-react/dist/esm/icons/x";
+import Minus from "lucide-react/dist/esm/icons/minus";
 import { Button } from "@/components/base/buttons/button";
 import { ModalShell } from "@/components/dialogs";
+import { useChatStore } from "@/features/chat/store";
+import { useTerminalStore } from "@/features/terminal/store";
 import type { CliUpdatePlan } from "@/lib/ipc";
+import type { CliInstallTerminalTarget } from "./cliInstallTerminal";
 import type { EngineId } from "./providers";
 import type { CliUpdateFlow, CliUpdateFlowState } from "./useCliUpdateFlow";
+import { isCliUpdateActive } from "./cli-update-state";
 
 /**
  * One-click CLI install/update dialog (CLI 一键安装): shows the exact
@@ -14,13 +19,8 @@ import type { CliUpdateFlow, CliUpdateFlowState } from "./useCliUpdateFlow";
  * installer output live while the run is active. All state lives in
  * useCliUpdateFlow; this component is pure rendering.
  *
- * While a run is active the dialog can't be dismissed (no X, Escape and
- * outside-press are swallowed by flow.close) — closing mid-run would
- * suggest the install stopped when it didn't.
- *
- * Official installer scripts (`plan.terminalCommand`) are not run by the
- * app: confirming types the line into the built-in terminal, after which the
- * dialog can close freely — the installer keeps running, visibly, in its tab.
+ * Closing an active task minimizes it; the task and its output live outside
+ * the settings route.
  */
 export function CliUpdateDialog({ engine, flow }: { engine: EngineId; flow: CliUpdateFlow }) {
   const { t } = useTranslation();
@@ -30,10 +30,11 @@ export function CliUpdateDialog({ engine, flow }: { engine: EngineId; flow: CliU
 
   return (
     <ModalShell
+      label={t("settings.cliUpdateTitle")}
       onClose={flow.close}
       className="max-h-[calc(100vh-48px)] w-[560px] max-w-[calc(100vw-32px)] overflow-y-auto p-6"
     >
-      <DialogHeader running={state.status === "running"} onClose={flow.close} />
+      <DialogHeader active={isCliUpdateActive(state.status)} onClose={flow.close} />
       <p className="mt-1.5 text-body-2-regular text-text-secondary">
         {t("settings.cliUpdateDialogDesc")}
       </p>
@@ -54,21 +55,20 @@ export function CliUpdateDialog({ engine, flow }: { engine: EngineId; flow: CliU
   );
 }
 
-function DialogHeader({ running, onClose }: { running: boolean; onClose: () => void }) {
+function DialogHeader({ active, onClose }: { active: boolean; onClose: () => void }) {
   const { t } = useTranslation();
   return (
     <div className="flex items-start justify-between gap-4">
       <p className="text-title-3-medium text-text-primary">{t("settings.cliUpdateTitle")}</p>
-      {!running && (
-        <button
-          type="button"
-          aria-label={t("common.cancel")}
-          onClick={onClose}
-          className="flex size-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
-        >
-          <X className="size-4" aria-hidden />
-        </button>
-      )}
+      <button
+        type="button"
+        aria-label={t(active ? "settings.cliUpdateMinimize" : "settings.cliUpdateClose")}
+        title={t(active ? "settings.cliUpdateMinimize" : "settings.cliUpdateClose")}
+        onClick={onClose}
+        className="flex size-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
+      >
+        {active ? <Minus className="size-4" aria-hidden /> : <X className="size-4" aria-hidden />}
+      </button>
     </div>
   );
 }
@@ -205,31 +205,23 @@ function StatusNotice({ state }: { state: CliUpdateFlowState }) {
 
 function DialogFooter({ state, flow }: { state: CliUpdateFlowState; flow: CliUpdateFlow }) {
   const { t } = useTranslation();
-  if (state.status === "running") {
+  if (isCliUpdateActive(state.status)) {
     return (
       <div className="mt-5 flex justify-end gap-2">
-        <Button size="small" disabled>
-          {t("settings.cliUpdateRunning")}
+        <Button variant="secondary" size="small" onClick={flow.close}>
+          {t("settings.cliUpdateMinimize")}
         </Button>
+        {state.terminal ? <GoToTerminalButton target={state.terminal} onDone={flow.close} /> : null}
       </div>
     );
   }
   if (state.status === "done") {
     return (
       <div className="mt-5 flex justify-end gap-2">
+        {state.terminal ? <GoToTerminalButton target={state.terminal} onDone={flow.close} /> : null}
         <Button size="small" autoFocus onClick={flow.close}>
           {t("settings.cliUpdateClose")}
         </Button>
-      </div>
-    );
-  }
-  if (state.status === "terminal") {
-    return (
-      <div className="mt-5 flex justify-end gap-2">
-        <Button variant="secondary" size="small" onClick={flow.close}>
-          {t("settings.cliUpdateClose")}
-        </Button>
-        <GoToTerminalButton onDone={flow.close} />
       </div>
     );
   }
@@ -238,6 +230,7 @@ function DialogFooter({ state, flow }: { state: CliUpdateFlowState; flow: CliUpd
       <Button variant="secondary" size="small" onClick={flow.close}>
         {t("common.cancel")}
       </Button>
+      {state.terminal ? <GoToTerminalButton target={state.terminal} onDone={flow.close} /> : null}
       <FooterPrimaryButton state={state} flow={flow} />
     </div>
   );
@@ -278,17 +271,27 @@ function FooterPrimaryButton({
   );
 }
 
-/** Leave Settings for the chat view, where the terminal dock running the
- * installer is visible. Its own component so the router hook is only used
- * once a terminal run exists. */
-function GoToTerminalButton({ onDone }: { onDone: () => void }) {
+function GoToTerminalButton({ target, onDone }: { target: CliInstallTerminalTarget; onDone: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { workspacePath, terminalId } = target;
+  const workspaceTab = useChatStore((state) => state.active?.workspacePath === workspacePath
+    ? state.active
+    : state.openTabs.find((tab) => tab.workspacePath === workspacePath));
+  const hasTab = useTerminalStore((state) => state.tabsByWorkspace[workspacePath]?.some((tab) => tab.id === terminalId));
+  if (!workspaceTab || !hasTab) return null;
   return (
     <Button
+      variant="secondary"
       size="small"
-      autoFocus
       onClick={() => {
+        const chat = useChatStore.getState();
+        if (chat.active?.workspacePath !== workspacePath) {
+          chat.focusTab(workspaceTab.engine, workspaceTab.sessionId, workspacePath);
+        }
+        const terminal = useTerminalStore.getState();
+        terminal.selectTab(workspacePath, terminalId);
+        if (!terminal.open) terminal.toggle(workspacePath);
         onDone();
         navigate("/");
       }}

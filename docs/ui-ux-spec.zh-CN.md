@@ -1,7 +1,7 @@
 # CC GUI 界面与交互规范（UI/UX Spec）
 
 > **版本**：v0.1（首版，随实现增量维护）
-> **适用范围**：`src/styles`、`src/components`、`src/features` 中所有用户可见的界面与交互
+> **适用范围**：`src/styles`、`src/components`、`src/features` 与 `mobile/android` 中用户可见的界面与交互
 > **关联代码**：`src/styles/theme.css`（设计 token）、`src/styles/typography.css`（文本样式）、`src/components/base/*`（基础组件）、`src/i18n/{zh,en}.ts`（文案）
 
 这是本项目界面与交互的**唯一约定来源**。凡是"两个地方长得不一样、动得不一样"的问题，先在这里定一条规则，再改代码；代码里出现的做法如果值得复用，就回写成规则。
@@ -76,7 +76,8 @@
 - **工作区里的 MCP 配置不自动执行**：MCP 页与 `/mcp` 面板打开时只自动检测用户自己配置里的服务（`autoProbeEligible`）；配置文件位于工作区内的条目（后端 `workspaceFile`，由 `mcp::source_in_workspace` 判定，未知来源按工作区处理）从不自动检测。手动检测（单条或「检测全部」）先弹「运行工作区里的 MCP 配置？」（`McpProbeConfirmHost`，`mcp_probe_plan` 提供内容）：列出命令与参数、工作目录、env 键名、脱敏后的 URL 与请求头键名，弹出时焦点不在「运行检测」上；确认绑定计划指纹（`McpProbePlan.fingerprint`，完整目标含参数与 env 值的哈希），每次检测前重读计划，指纹没变不再询问，变了（`git pull` 或 agent 改了文件，哪怕列表还没刷新）就重新询问；检测请求带上已确认的指纹，后端重新计算不一致时以 `conflict` 拒绝执行，前端随即忘掉这条确认。拒绝后「检测全部」只检测用户级服务。检测工作区条目时 URL 与请求头里的 `${ENV}` 原样发送、不展开（避免把环境变量里的密钥发到仓库指定的地址）。回归：`probe-store.test.ts`、`probe-confirm.test.ts`、`McpProbeConfirmHost.test.tsx`、`McpSection.test.tsx`、Rust `mcp::probe::tests`。
 - **使用统计可关闭，且不在页面里运行第三方脚本**：「设置 → 关于 → 使用统计」开关（`AnalyticsSetting.tsx`，仅桌面端显示，默认开启，存 `AppSettings.analyticsEnabled`，只经 `analytics_enabled_get/set` 读写，整对象保存时缺省该字段会保留原值）。每次启动由后端（`baidu_tongji.rs`）向百度统计发一次 hm.gif 访问记录，内容只有版本、系统、界面语言、屏幕尺寸与随机访客 ID，不带页面地址与任何令牌；主窗口与 Web 端都不加载 `hm.js`，CSP 不放行百度域名。保存失败时开关回到原状态并提示 `settings.analyticsSaveFailed`。
 - **电脑操控与外网访问设置只在桌面端可用**：Web 访问端输入 `/ccgui-cua`（带不带内容都一样）在会话错误条显示 `chat.cuaDesktopOnly`，不当普通消息发出；后端 dispatch 也强制关闭电脑操控。Web 端的外网访问面板只显示 `settings.webWanDesktopOnly`：中继启停、无人值守、部署与设备批准都会被后端以 `desktop-only:` 拒绝，远端调 `update_app_settings` 时远程访问与统计相关字段保留桌面端现值；设备撤销仍可在 Web 端操作（只会收紧访问）。Web 端令牌从地址栏读到后移入当前标签页的 sessionStorage 并用 `history.replaceState` 清掉。
-- **CLI 官方安装脚本在可见终端里运行**：npm 渠道仍在对话框内运行并流式显示输出；claude / codex 的官方安装脚本不由应用隐藏执行，确认后在当前工作区的内置终端新开页签输入后端给出的命令（`plan.terminalCommand`，按终端 shell 生成，末尾带 `__CCGUI_CLI_DONE__<退出码>` 标记），对话框显示「在终端中运行」/「已开始，前往终端」，可关闭。版本处显示「更新中…」直到出现完成标记、页签关闭或超过 30 分钟，然后重新检测版本，退出码非 0 显示错误。没有活动工作区时提示先打开工作区，终端打不开时引导复制手动命令。不使用 `-ExecutionPolicy Bypass`，不隐藏窗口。终端在工作区目录里打开，而 cmd 会先在当前目录找程序：Windows 下 cmd / Git Bash / fish 一律用 PowerShell 的绝对路径（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`），不写裸名 `powershell`；非 Windows 用 `bash -c 'set -o pipefail; curl … | bash'`，下载失败不会被当成成功，也不改用户 shell 的选项。打开终端期间（`launching`，最长约 7 秒）按钮保持禁用，连点不会开出第二个页签；这期间关闭对话框，结果回来时不会再弹出，安装仍在终端里跟踪到完成。
+- **CLI 官方安装脚本在可见终端里运行**：npm 渠道由应用执行并流式显示输出；claude / codex 的官方安装脚本不由应用隐藏执行，确认后在当前工作区的内置终端新开页签输入后端给出的命令（`plan.terminalCommand`，按终端 shell 生成，末尾带 `__CCGUI_CLI_DONE__<退出码>` 标记），对话框提供「前往终端」。版本处显示「更新中…」直到出现完成标记、页签关闭或超过 30 分钟，然后重新检测版本，退出码非 0、终端关闭或等待超时均显示对应结果。没有活动工作区时提示先打开工作区，终端打不开时引导复制手动命令。不使用 `-ExecutionPolicy Bypass`，不隐藏窗口。终端在工作区目录里打开，而 cmd 会先在当前目录找程序：Windows 下 cmd / Git Bash / fish 一律用 PowerShell 的绝对路径（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`），不写裸名 `powershell`；非 Windows 用 `bash -c 'set -o pipefail; curl … | bash'`，下载失败不会被当成成功，也不改用户 shell 的选项。打开终端期间（`launching`，最长约 7 秒）按钮保持禁用，连点不会开出第二个页签；任务可在应用右下角继续跟踪。
+- **CLI 安装任务可最小化**：确认安装后，点击最小化、按 Esc 或点击弹窗外部均可将进行中的任务收起到右下角。换页不影响任务，卡片更新 CLI 名称、运行状态及最新输出，点击恢复详情；完成或出错后保留结果，用户可关闭卡片。只有正在安装或更新的本机 CLI 的安装入口、会话选择项和发送操作暂时不可用，其他 CLI 和应用页面照常使用。安装成功后刷新该 CLI 的版本和会话中的可用状态。
 - **DSH 只在明确可用时自动启动，从不结束别人的进程**：自动启动需要开关开启、CLI 管理里 dsh 已启用、dsh 已安装，任一不满足就完全不探测端口。端口被其他程序占用（含返回 401）时只提示「端口 X 已被其他程序占用」，不结束任何进程；「停止」只结束 CC GUI 自己启动的 `dsh web`。
 - **引擎禁用时不挂载认证区**：`CliConfigBody` 的禁用遮罩只是视觉效果，Pi / OMP 与 CodeBuddy 的认证区在引擎禁用时直接不渲染（它们会读 CLI 自己的凭据库）。Pi / OMP 认证区只在打开页面与本区写入后读取，不在窗口获得焦点时刷新（终端 OAuth 登录会先离开设置页，回来时重新挂载）。回归：`CliConfigBody.test.tsx`、`PiFamilyAuthSection.test.tsx`。
 - **读取本机 CLI 登录凭据前先征得同意**：插件经 `limits.read` 查询订阅限额时，宿主在读取任何凭据（Claude Code 的 macOS 钥匙串条目或 `.credentials.json`、Codex 的 `auth.json`）之前，由后端 `usage_limits::consent::require` 拒绝（`CredentialConsentRequired: ` 前缀），前端 `withCredentialConsent`（`src/lib/credential-consent.ts`）把它变成一次桌面确认框（`CredentialConsentDialogHost`）：逐项列出本机实际路径 / 钥匙串服务名与唯一发送目标（`api.anthropic.com` / `chatgpt.com`），说明插件拿不到凭据、不会修改或刷新；弹出时不聚焦「允许」（`ConfirmDialog` 的 `initialFocus="none"`：它由插件后台查询触发，可能正赶上用户在输入框里打字，误按回车不能等于授权）；并发查询只问一次，拒绝后本次运行不再弹出（插件轮询不能变成弹窗循环），同意写入 `<app home>/cli-credential-consent.json` 后重试原查询。插件详情页 `limits.read` 权限下显示当前状态：「允许」走同一确认框（先看清读取位置再授权），「撤销」立即生效并在本次运行内不再询问。Web 访问端没有同意路由，不弹框、原错误透传（同目录授权）。
@@ -229,6 +230,14 @@
 - **文件树批量操作挂在合成根行，不单独占一行**：`FileTree` 不再有那条 `h-8` 工具条——它只有右对齐的两个 24px 图标，却把整棵树下推 32px，且与面板标题栏的 `文件/变更` 页签条重复一层工具条。刷新、展开已加载的文件夹、收起全部文件夹三个图标与「添加到聊天」`+` 走同一槽位，挂在合成根行（`visible-nodes.ts` 的 depth-0 行）上，随该行悬停或键盘聚焦出现；`title` 写明快捷键（`Alt+Shift+→` / `Alt+Shift+←`，常量提到 `tree-shortcuts.ts` 供 `FileTree` 的 keydown 与根行按钮共用）。根行不存在时（空目录、首屏读取中、根目录报错）没有按钮，批量操作仍由同一组快捷键承担。面板最小宽 = 默认宽 = 300px，所以不把这些图标塞进标题栏（加进去就占满 298/298，再来一个插件页签即溢出）。
 - **文件树右键复制/粘贴与系统剪贴板同步**：复制保留树内项并写入系统文件列表（路径尾随空白不裁剪），连续原生写入串行。无论写入成败，写入尝试之后都用 `clipboard_change_count` 记下系统剪贴板代次（macOS `changeCount` / Windows `GetClipboardSequenceNumber`，不打开剪贴板，别的程序占着剪贴板时也读得到），存进树内项 `TreeClipboard.osChangeCount`，重命名时随路径一起重映射（只有该项路径真的变了才换新对象，别处改名不打断进行中的写入记下代次）。粘贴等待当前写入完成后读一份 `{ paths, changeCount }`，由 `paste-source.ts` 的 `choosePasteSource` 选来源：代次仍等于树内项记下的值（此后哪里都没有新复制），或无法比较（Linux / Web 没有代次、代次读取失败），粘树内项——复制后改名粘的是新名字，写入失败也不会粘出系统里残留的旧文件；代次已变说明系统里是更新的复制，有文件就由宿主粘系统文件，只有文本则提示没有可粘贴的项目。读取失败不当空列表回退：代次仍等于树内项记下的值时（Windows 别的程序占着剪贴板，代次照样读得到）照常粘树内项，否则提示现有操作错误。菜单「粘贴」的可用状态与实际粘贴同一判定：打开菜单时（等当前复制写入完成后）读一份快照交给 `choosePasteSource`，判为没有来源就置灰（例如树内复制之后又复制了一段文字）；快照未返回或读取失败时只看树内项。菜单只接受最新打开的探测，关闭或卸载使迟到结果失效，实际粘贴仍重新读取。源路径只由宿主读取（`paste_clipboard_items` 仅接收目标目录），目标受工作区/授权根约束；该命令只在主线程读剪贴板，复制放到后台阻塞线程（与 `paste_item` 一致），粘贴大目录时窗口不卡。Windows 写 `CF_HDROP` 前把树路径里的 `/` 换成 `\`（树内路径一律用 `/` 拼接）。授权重试（`grant.ts`）同样原样传路径、不裁剪。文件和目录先用 `std::fs::copy` 复制到独占同级临时项（名字不含源文件名，长文件名不会因后缀超限；保留权限位，macOS 上走 APFS 克隆并保留修改时间与扩展属性），完整成功后以不替换已有目标的原子重命名发布；文件系统不支持排他重命名时（macOS 上的 exFAT 返回 ENOTSUP，Linux 网络 / FUSE 挂载可能返回 EINVAL）退回「先确认目标不存在再重命名」。中途失败清理临时项，清理失败明确报告残留路径。顶层符号链接在 canonicalize 前拒绝，多选粘贴逐项报告失败。回归：`useFileTreeOperations.test.tsx`、`paste-source.test.ts`、`grant.test.ts`、`composer-editable.test.tsx`、`files.rs` 复制事务用例、`clipboard.rs` 平台用例。
 
+- **触屏工作区的新建会话**：工作区与 Git worktree 行在不支持悬停或使用触屏指针时直接显示加号，点击后在该目录打开新会话草稿。使用鼠标时，悬停或键盘聚焦该行可显示加号；移除工作区维持原有入口。回归：`tests/browser/workspace-pin.html`。
+
+- **Codex 记忆引用的显示**：桌面端聊天与 Android 消息预览及详情隐藏助手回复末尾的结构化记忆引用，流式输出时也隐藏正在接收的引用标记。桌面端的复制按钮复制显示正文，代码示例、用户消息和已保存的会话原文保持不变。
+
+- **远程发送的消息同步**：手机或远程网页发送的消息在所属会话中显示为用户消息，排在本轮流式回复之前。同步不切换桌面端当前标签，不修改其他会话的草稿。发送端已有的消息不会重复添加，加载会话历史时不会再插入同一条消息。
+
+- **Android 对话输入区**：正文输入框独占一行，下方依次显示只读 CLI、可选择的模型、思考等级、权限和发送按钮。长模型名可截断，点击可在选项列表中查看完整名称。选项标题只显示字段名，列表优先读取本机缓存，可手动刷新。每个会话的设置在下一条消息生效；运行中发送原位变为停止，无法由当前设备控制时显示为不可用。
+
 ### 3.1 自动压缩：阈值控件与幕布行
 
 - **压缩过程在时间线上只有一条灰线（幕布行），不是气泡**：宿主发出的 `/compact` 用户行（手动按钮或跨过阈值的自动压缩，`ConversationFooter.tsx` 的 `compactSession`）原位渲染为一行右对齐的灰色「‹ 正在压缩上下文 ›」（`MessageTimeline.tsx` 的 `CompactionCurtain`；`internal-rows.ts` 的 `isCompactCommandRow` 把该用户行转成 `curtain` 行）。它属于那条消息，压缩结束后继续留在历史里——用户要能回看「这里压缩过」；原先是用户气泡，已按同一提交移除。阈值触发压缩完成后 footer 自动补发的续接提示（`chat.autoCompactResume`）两语都按 `isResumeNudgeRow` 过滤，从不渲染，模型的回复才是可见部分。
@@ -248,12 +257,21 @@
 
 - **`/` 命令面板区分磁盘命令与引擎上报的命令**：磁盘 `commands/`、`skills/` 先列，引擎在 `system/init` 上报的 `slash_commands` 作为「CLI 命令」分组排在最后——空查询只渲染前 50 条（`SLASH_MENU_LIMIT`），用户自己的命令/技能不能被挤出去；CLI 行只在该引擎（当前为 Claude）的会话展示，`__` 开头的内部命令与 `heapdump` 不列出。本地型内置命令（`/usage`、`/context` 等）由 CLI 本地处理、没有流式事件，解析器把 `num_turns: 0` 的 `result` 文本作为助手消息显示，避免选中后出现空白回合；stopped-task 的零轮记账行（空 `result`）仍被跳过。实现：`src-tauri/src/slash_commands.rs`、`src-tauri/src/engine/claude.rs`、`src/components/application/ai-chat/slash-command-menu.tsx`、`src/features/chat/store/engine-events.ts`。回归：`slash_commands::tests::disk_entries_stay_within_the_menu_cap_when_cli_advertises_many`、`internal_cli_names_are_not_listed`、`engine::claude::tests::local_command_output_reaches_the_chat`、`slash-command-menu.test.tsx`。
 
+### 本机 Bot 任务
+
+- Windows 桌面侧栏的「本机 Bot 任务」显示引擎和任务进度。CLI 会话尚未创建时可从任务行停止当前 Bot 回合；只有会话创建后才能打开会话和接管输入。后台启动与输出不切换当前视图，不改动其他会话的草稿、焦点或发送状态。
+- 设置中的「能力扩展 → Bot 接入」包含 HTTP MCP、Agent Skills、本地 stdio 和权限管理。首次打开显示 HTTP MCP，服务需显式启用，只在本机监听。端口应用失败时保留已运行的服务。即使权限设置暂时无法读取，也可停止 HTTP 服务和撤销令牌。启用服务、添加接入方和刷新令牌需要已保存的访问范围。
+- HTTP 令牌按接入方签发，在本次设置打开期间可分别查看，默认遮蔽。支持复制令牌、完整配置和 Skill 专用 JSON。重新打开设置后仅显示指纹；刷新或撤销需确认且只影响对应接入方。HTTP 和 stdio 的连接测试只验证连接、鉴权和工具发现，结果在各自令牌输入框下方显示。stdio 配置模板明确标示需要填写令牌，完整配置可直接复制。操作完成后若读取状态失败，分别显示操作结果与状态读取提示。技能可复制或导出，目录已存在时保留原内容。
+- Bot 控制时，原会话的消息列表继续更新，底部输入区显示「接管并输入」。接管成功后显示并聚焦输入框；当前 Bot 回合尚未结束时可写草稿，也可停止该回合，待它结束后发送。
+- 人工侧没有草稿、附件、输入法选字、待确认事项或正在运行的人工回合时，输入区失焦 1.5 秒或保持空白且 20 秒没有输入后交还给 Bot。切换会话同样适用；重新聚焦取消失焦等待。鼠标移开和输入区内部控件之间切换不触发失焦交还。交还不会发送消息。
+- 显示「正在交还给 Bot」时，当前任务的输入和附件区暂停交互；其他会话可照常编辑。请求失败后恢复输入。配置和工具参数见 [本机 Bot 任务 MCP](design/local-task-mcp.zh-CN.md)。
+
 ## 4. 动作反馈
 
 - **文件链接插件菜单**：聊天文件链接右键菜单在「打开文件」与「在浏览器中打开」（仅 HTML）之后、所选外部编辑器之前显示 `ctx.ui.registerFileLinkMenuItem` 的贡献项（权限 `ui:file-link-menu`，SDK 0.3.23）。插件项之间按 `order`、再按 scoped id 排序；接收右键链接自己的路径与会话工作区，不读取当前编辑器目标。无法解析的路径可见但禁用；点击后按「打开文件」同一链路重新解析，解析为 null、或期间插件卸载/同 key 重新注册时不调用旧回调；解析沿用现有候选路径回退，不保证文件存在。label 非字符串或空白、label/visible 抛错时只丢掉该行；run 同步抛错与 Promise 拒绝只记控制台，失败静默（与本菜单其他项一致）；图标包 PluginBoundary；卸载时已打开的菜单立即移除该行。web 访问模式下插件项照常显示，由插件用 `ctx.host.isWeb` 自行决定。回归：`FileLinkContextMenu.plugins.test.tsx` 与插件 context 权限/清理测试。
 - **并发会话运行状态点**：侧栏、页签、工作区头行和收起的 worktree 聚合状态复用 `sidebar-thread-status`。运行中保持 0.92s 呼吸节奏，只动画 `transform` / `opacity`，光晕阴影保持静态，避免并发会话逐帧重绘阴影。退避重试与系统减少动态效果下保持静态蓝点，未读完成态保持静态绿点。浏览器回归：`tests/browser/concurrent-status.html`（1 / 6 / 12 会话，侧栏 + 页签 + 工作区聚合点，正常 / 重试 / 完成、亮暗主题和减少动态效果）。
 - **大型过程组有界展示**：`ProcessDisclosure` 每页最多 40 条思考/工具条目，默认展示最新页；「上一页 / 下一页 / 回到最新」保留全部历史可访问。用户翻到旧页后，新增工具不抢回最新页；对话内搜索命中隐藏条目时展开过程并定位到对应页。大组或批量入场取消 blur/height/mask 动画，不裁剪思考或工具原文。
-- **过程组只在真正结束阶段收起**：`ProcessDisclosure` 在「有回答文字出现在它之后」或「本轮结束」时才自动折叠过程组（包括纯工具调用组；设置 → 通用 → 行为「思考结束后自动收起」关闭时保持展开）；思考在工具调用之间 settle / 恢复时保持展开，不再在工具边界反复收起、展开——那会让仍在运行的过程消失，也让时间线来回跳。折叠后同一轮里的新思考不会让已出现答案文字的旧过程行重新展开；用户点击标题的展开 / 收起仍优先于自动化，文本气泡之后出现的新过程行照常自动展开。重新挂载（虚拟列表滚回、保活淘汰后重开、后台结束后切回）时按同一规则取初始状态：已有回答文字或本轮已结束的过程行直接以收起状态挂载，不会先展开再跳动。回归：`ProcessDisclosure.test.tsx` 的运行中 / 回答开始用例、`MessageTimeline.test.tsx` 的过程行折叠时机用例。
+- **过程组默认折叠**：桌面端和 Android 将相邻的思考与工具调用放入同一过程组。标题显示条目摘要，点击展开查看思考正文、工具参数和结果，较长内容提供继续查看的入口。新收到的增量不会替用户改变展开状态，对话内搜索可打开命中的过程组。桌面端关闭「思考结束后自动收起」时保留最新过程组自动展开的行为。
 - **性能诊断入口**：底部状态栏「性能」与设置「其他 → 性能诊断」页的「查看性能诊断」按钮打开同一个弹窗（该页已从「社区与反馈」页移出，含说明与打开按钮）。默认开启，提供「自动性能诊断」开关并持久保存选择；关闭停止前端与原生采样、清空记录和预览，重新开启从新窗口开始。关闭前提示先导出需保留的证据；保存失败保留原状态并显示错误。前端与原生各保留最近 **5 分钟、最多 60 条**，记录仍仅在内存，重启清空。默认只读预览与「复制诊断摘要」使用不超过 **12,000 UTF-8 字节**的结构化摘要（峰值、前五进程、峰值附近采样与最严重阻塞附近采样）；「导出完整诊断文件」保留当前快照的全部数据，以紧凑 JSON 保存，不拼接旧报告。桌面选择保存路径，取消不提示成功，写入失败提示重试；Web 发起下载后仅提示已发起，不假称落盘成功。按钮生成前/操作中禁用，窄屏允许换行。保留隐私、单核与整机 CPU 区别及 WebKit 候选归属说明；原生不可用仍可复制前端摘要；剪贴板拒绝显示 `role="alert"` 并保留手动选择文本。弹窗使用 `ModalShell`、标准按钮与可滚动内容区，不新增刷新入口。
 - **工具输出有界渲染，不裁剪原文**：`ToolPayloadViewer.tsx` 的 `BoundedPre` 把展开后的命令结果 / 参数 / 通用结果渲染上限设为 **32,000 字符**，`FileDiffViewer` 的差异行上限为 **400 行**；超出部分不渲染进 DOM（MB 级 bash 日志、巨型 diff 展开时冻结滚动与布局），底部条给出「已截断显示前 N 字符（共 M 字符）」/「已显示前 N 行差异（共 M 行）」与「显示全部」按钮，点击后才渲染完整内容。数据本身不变，复制走原始值；文案在 `chat.toolPayloadTruncated` / `chat.toolDiffTruncated` / `chat.toolPayloadShowAll`。
 - **OMP 常驻 ACP 守护进程与会话预热**：本机普通 OMP 会话由应用内单实例常驻 `omp --mode acp` 守护进程统一承接，支持跨会话、跨工作区并发与热切换模型/推理强度，无需按会话重启进程；切到 OMP 页签或新建 OMP 对话时后台预热守护进程（已有会话只做 `session/resume` 预加载，不切模型/推理强度、不写会话记录、不产生用户回合），关闭页签时释放该会话句柄；打开会话编辑器（含外部编辑器）时先释放该会话并阻止编辑期间预热/重载，写回磁盘不再发 `session/close`；检测到会话文件被外部改动时不再发 `session/close`（空闲直接强杀守护进程由下次发送重建，忙时报错提示稍后再试），避免 OMP 退出记录把叶子拉回旧分支。配置/权限漂移时优雅排空旧守护进程并无缝重建；空闲 2 小时（无运行中回合）自动退出，下次发送或预热重新拉起。非「完全访问」权限下 OMP 发起的 `session/request_permission` 以问题卡交给用户选择（关闭卡片即拒绝），宿主不代选；Stop 后 2s 内 OMP 未确认取消时界面先收尾，同一会话的下一次发送最多等待 15s 让上一轮结束，超时给出「上一轮仍在停止中」提示。登录变化由 OMP 自身在取用凭据前检测，宿主不读取 OMP 的 `agent.db`。用户配置为按需启动的 MCP 由守护进程以 `--mcp-lazy --` 包装处理；计划审批、WSL、电脑操控、记忆 Bot 与受限工具调用仍使用各自隔离传输。
@@ -343,6 +361,14 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 ## 5. 加载、空状态与错误
 
+- **Android 远程访问和设置**：Material 连接表单同时显示地址和授权码，格式错误显示在对应字段下方。授权码默认隐藏，可通过输入框内的按钮核对，开始连接或离开表单时重新隐藏。连接进度、等待电脑批准和连接失败信息显示在表单内。顶栏右侧打开原生设置页，依次显示设备、连接、应用和更新信息，地址不含授权码；连接失败时可重试，主动断开前确认。实现：`mobile/android/app/src/main/res/layout/`、`MainActivity.java`、`SettingsPanel.java`。
+- **Android 最近会话与返回**：首次连接成功或从已保存的连接重新打开 App 时，打开左侧栏。在「工作区」上方显示「最近会话」，最多四条，按已同步的桌面会话更新时间降序排列。每行显示标题和所属工作区。仅纳入桌面会话目录中已登记到未归档工作区、所属 CLI 已启用的会话；本机缓存和未保存草稿不参与此列表。加载失败后可重新打开侧栏重试。设置和侧栏优先处理返回；对话页未打开这些界面时，按一次系统返回退出 App。实现：`SessionDirectory.java`、`WorkspaceDrawer.java`、`ChatPanel.java`、`SessionNavigation.java`、`MainActivity.java`。
+- **Android 工作区与会话切换**：对话页左上角可打开侧栏。点击各工作区标题收起或展开该目录最近三条会话，标题行的加号可新建。侧栏折叠状态按授权连接和目录保存，重新打开 App 后恢复，不受清除历史缓存影响。只有点击「查看更多会话」才进入该目录的分页列表，点击「加载更多会话」追加下一页并保留浏览位置。每个已打开的会话使用独立的横向标签，标题单行省略，当前会话使用强调色描边，运行中有状态标记。两个或更多会话时，标签栏右侧可以打开显示完整标题、工作区和 CLI 的切换列表。在本次运行中，切换会话或浏览侧栏时保留草稿、浏览位置以及已加载的记录。实现：`WorkspaceDrawer.java`、`WorkspaceFolds.java`、`SessionTabs.java`。
+- **Android 聊天页版式**：聊天页和工作区侧栏的顶栏最低为 56 dp，标题为 16 sp，副标题为 11 sp。聊天正文和输入框使用 14 sp，会话标签和侧栏行使用 12～13 sp。侧栏最宽 304 dp，并在窄屏上保留可点击的遮罩。顶栏图标、会话标签和侧栏行保留至少 48 dp 的触控高度，字号随系统设置缩放。实现：`conversations.xml`、`theme.xml`、`ChatPanel.java`、`WorkspaceDrawer.java`、`SessionTabs.java`。
+- **Android 气泡与历史**：用左右位置和颜色区分收发消息。气泡与「查看全文」共用 Markdown 渲染，宽表格支持横向滑动。助手回复末尾的引用元数据不进入可见正文。相邻思考、工具和结果默认折叠。重连刷新组合最新页、已读历史及工具内容；有缺口时保留已显示的记录并在后台补齐。向上接近顶部时预加载，插入旧记录后保持阅读位置。使用 AndroidX 消息列表；原生滑块长度不随可见消息的高度变化。实现：`ChatPanel.java`、`ChatMarkdownView.java`、`AssistantText.java`、`ConversationTimeline.java`、`HistoryEdge.java`、`HistoryRecyclerView.java`。
+- **Android 对话复制**：用户气泡末端的复制图标复制该条 Markdown 原文；已结束且已加载本轮开头的回复只在最后一段可见助手正文的气泡末端显示复制图标。图标使用紧凑按钮，保留读屏标签和长按提示，无复制入口时不保留该区域。复制保留 Markdown 正文，不包含思考、工具调用、工具结果或内部引用元数据。继续支持长按选取片段。Android 13 起使用系统复制反馈并隐藏剪贴板正文预览；更早版本显示复制提示。实现：`ChatPanel.java`、`ConversationTimeline.java`。
+- **Android 运行状态与会话信息**：输入框上方区分发送、运行、流式输出、电脑端待确认、结束和失败。只有收到助手文本增量时显示「正在输出」，断线时以连接状态为准。点击聊天标题查看 CLI、模型、思考等级和手机发送时的权限模式；未知值显示「未记录」，查看信息不修改会话配置。实现：`ChatPanel.java`、`Conversation.java`。
+- **Android 启动恢复与缓存**：成功连接后加密保存连接和会话位置；工作区会话目录、已读历史和会话选项同样加密保存，并按连接隔离。再打开 App 自动连接并优先显示本机记录；后台核对最新页，主机确认内容未变时沿用当前消息行和阅读位置。已有会话须完成校验才能发送。工作区已读取的会话分批从本机目录展示，向上浏览同样优先读取缓存。缓存默认上限 64 MB；设置页在用量之后显示清除图标，在上限之后显示调整图标。清除需确认，只影响本机缓存，不清除折叠偏好。主动断开关闭自动连接，重新打开 App 不会自动发送输入。实现：`StartupProfile.java`、`MainActivity.java`、`ChatPanel.java`、`WorkspaceDrawer.java`、`SettingsPanel.java`、`PhoneHistoryCache.java`。
 - 整块区域加载：`CenteredSpinner`；有内容但空：`EmptyState`（都来自 `src/components/base/empty-state.tsx`）。列表局部加载用行内文字或 `Loader2`，不要动辄整屏转圈。
 - 行内错误：`role="alert"` 容器 + `text-text-error-primary` 文案 + 明确的下一步（重试 / 关闭）。
 - 警告与失败要区分：可恢复的失败给重试入口，不可恢复的（未安装、平台不支持）给说明或跳转，不给假按钮。
@@ -374,6 +400,12 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 入口 | 文件 | 反馈接入 | 备注 |
 |---|---|---|---|
+| Android 远程连接重试 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/MainActivity.java` | 表单内的圆形加载提示或设置页连接状态 | 连接失败可重试，重新连接不重发会话消息 |
+| Android 最近会话加载 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/WorkspaceDrawer.java` | 打开侧栏时同步桌面目录，同步后在工作区上方显示最近四条 | 只使用连接期间同步的会话；工作区仍可先显示本机缓存，失败时重新打开侧栏重试 |
+| Android 会话历史加载 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/ChatPanel.java` | 有本机记录时直接显示，旧页请求期间在列表顶部短暂提示 | 接近顶部时提前读取上一轮；刷新时保留既有消息并补齐缺口，插入时保留阅读位置 |
+| Android 会话缓存管理 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/SettingsPanel.java` | 用量行显示读取状态，更新期间禁用容量和清除按钮 | 调整后显示新用量；清除需确认，失败保留操作入口供重试 |
+| Android 会话选项刷新 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/ComposerBar.java` | 列表优先从本机缓存读取，等待远程响应时显示可取消的提示 | 模型、思考等级或权限列表可手动刷新；切换会话时忽略先前会话的响应 |
+| Android 工作区会话分页 | `mobile/android/app/src/main/java/io/ccgui/mobile/preview/WorkspaceDrawer.java` | 首次显示加载提示，继续加载保留已显示的会话 | 失败可重试，切换目录后忽略之前的响应 |
 | 变更（git）刷新 | `src/features/git/ChangesPanelHeader.tsx` | `useActionFeedback({ spin: true })` | **参考实现**；pull/push 只做 click → 对号 |
 | 文件树刷新 | `src/features/files/FileTreeRow.tsx` | `useRunningFeedback(filesStore.refreshing)` | 入口在工作区根行（合成根节点），随该行悬停出现（同该行「添加到聊天」加号）；刷新可能由别处触发，故走状态驱动 |
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error`。一次刷新同时重读索引与 `featured.json`（精选是软依赖：拉不到只清空轮播，不写 `error`） |

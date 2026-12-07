@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { ipc, type AppSettings, type DshHostStatus } from "@/lib/ipc";
 import { pickFile } from "@/lib/platform";
-import { useCliUpdateFlow, type CliUpdateFlow } from "./useCliUpdateFlow";
+import { useCliUpdateState } from "./cli-update-state";
+import { beginCliUpdate } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
 const DEFAULT_HOST = "127.0.0.1";
@@ -41,7 +42,6 @@ export interface DshHostSectionState {
   start: () => Promise<void>;
   stop: () => Promise<void>;
   updateCli: () => Promise<void>;
-  updateFlow: CliUpdateFlow;
   save: (patch: Partial<AppSettings>) => Promise<void>;
   commitHost: () => void;
   commitPort: () => void;
@@ -134,6 +134,11 @@ function useDshHostProbe() {
 
   useEffect(() => {
     void refreshStatus();
+    return useCliUpdateState.subscribe((state, previous) => {
+      if (state.tasks.dsh?.status === "done" && previous.tasks.dsh?.status !== "done") {
+        void refreshStatus();
+      }
+    });
   }, [refreshStatus]);
 
   return {
@@ -235,15 +240,8 @@ export function useDshHost(): DshHostSectionState {
   // in the CLI 管理 page header, both backed by the same session store. The
   // CTA opens the confirm-plan dialog and streams the install log there.
   const { updating } = useCliVersionStatus("dsh");
-  const [cliError, setCliError] = useState<string | null>(null);
-  const updateFlow = useCliUpdateFlow("dsh", {
-    onSuccess: () => {
-      setCliError(null);
-      void probe.refreshStatus();
-    },
-    onError: setCliError,
-  });
-  const updateCli = updateFlow.begin;
+  const cliError = useCliUpdateState((state) => state.tasks.dsh?.error ?? null);
+  const updateCli = useCallback(() => beginCliUpdate("dsh"), []);
   const view = deriveDshView(probe.status, settings, probe.probeError, {
     checking: probe.checking,
     starting: probe.starting,
@@ -258,5 +256,5 @@ export function useDshHost(): DshHostSectionState {
     refreshStatus: probe.refreshStatus,
   });
 
-  return { t, ...probe, cliError, updating, updateCli, updateFlow, saveError, save, ...view, ...form };
+  return { t, ...probe, cliError, updating, updateCli, saveError, save, ...view, ...form };
 }

@@ -830,6 +830,7 @@ fn import_legacy_workspaces_from(db: &Db, path: &std::path::Path) -> Result<(), 
 }
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    crate::local_tasks::state::migrate(conn)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS workspaces(

@@ -127,7 +127,7 @@ export function UpdateToast() {
           exit={{ opacity: 0, y: 16 }}
           transition={{ duration: 0.18 }}
           role="status"
-          className="fixed bottom-4 right-4 z-105 flex w-80 flex-col gap-3 rounded-2xl border border-separator-border bg-background-primary-default p-4 shadow-xl"
+          className="pointer-events-auto flex w-full flex-col gap-3 rounded-2xl border border-separator-border bg-background-primary-default p-4 shadow-xl"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">

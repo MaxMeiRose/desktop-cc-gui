@@ -38,6 +38,17 @@ describe("filterEngineOptions", () => {
     expect(out[0]?.available).toBe(true);
     expect(out[0]?.disabled).toBe(false);
   });
+
+  it("disables only the CLI being updated in a local workspace", () => {
+    const engines = [engine("codex", { available: false }), engine("claude")];
+    expect(filterEngineOptions(engines, null, t, ["codex"])).toMatchObject([
+      { id: "codex", disabled: true, disabledReason: "chat.engineUpdating" },
+      { id: "claude", disabled: false },
+    ]);
+    expect(filterEngineOptions(engines, ["codex"], t, ["codex"])).toMatchObject([
+      { id: "codex", available: true, disabled: false },
+    ]);
+  });
 });
 
 describe("orderEngineOptions", () => {

@@ -45,6 +45,8 @@ import {
 } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import {
+  isTranscriptRow,
+  markTranscriptRows,
   mergeExternalSessions,
   preserveUnscannedSessions,
   visibleSessions,
@@ -144,16 +146,6 @@ type StatusRowSource = {
 };
 // Appending rows changes their local seq, not their transcript identity/order.
 const statusRowSources = new WeakMap<Message, StatusRowSource>();
-// Rows parsed from a transcript carry the engine host's clock; rows appended
-// from the live event stream carry this machine's. The two clocks are not
-// comparable (a WSL / remote host can run minutes behind after a suspend), so
-// supersede checks only trust timestamps from transcript rows.
-const transcriptRows = new WeakSet<Message>();
-
-function markTranscriptRows(rows: Message[]): void {
-  for (const row of rows) transcriptRows.add(row);
-}
-
 type StatusRefreshTask = {
   retriesScheduled: number;
   /** Retry attempts since the last `done` / `error` / tab revisit; unlike
@@ -347,7 +339,7 @@ function freshStatusRows(
   // clock; everything else in `current` is live.
   const pageRows = new WeakSet(pageMessages);
   const sameClock = (message: Message) =>
-    pageRows.has(message) || transcriptRows.has(message);
+    pageRows.has(message) || isTranscriptRow(message);
   // A tool snapshot can supersede a delivery only if its state is retained
   // too. Keep it hidden rather than adding a second visible hub/task row.
   const sourceKey = (message: Message) => JSON.stringify([
@@ -406,7 +398,7 @@ function freshStatusRows(
     const message = withoutSupersededJobs(source, transcript, sameClock);
     if (!message) continue;
     const appended = { ...message, seq: seq++, role: AGENT_STATUS_ROLE, text: "" };
-    transcriptRows.add(appended);
+    markTranscriptRows([appended]);
     statusRowSources.set(appended, {
       seq: statusRowSources.get(source)?.seq ?? source.seq,
       signature,
@@ -1144,7 +1136,7 @@ export function createSessionActions(
       );
       const existing = get().bySession[key];
       if (existing?.loading) return;
-      if (existing && existing.messages.length > 0) {
+      if (existing && existing.messages.length > 0 && !existing.liveHistoryPending) {
         void refreshSubagentStatus(key);
         return;
       }
@@ -1157,12 +1149,23 @@ export function createSessionActions(
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
         markTranscriptRows(page.messages);
         markTranscriptRows(page.subagentHistory);
+        const current = get().bySession[key];
+        let messages = page.messages;
+        if (current?.liveHistoryPending && current.messages.length) {
+          const liveStart = Date.parse(current.messages[0].ts ?? "");
+          const boundary = page.messages.findIndex((message) => Date.parse(message.ts ?? "") >= liveStart);
+          const prefix = boundary < 0 ? page.messages : page.messages.slice(0, boundary);
+          const offset = prefix.length ? prefix.at(-1)!.seq - current.messages[0].seq + 1 : 0;
+          messages = offset ? [...prefix, ...current.messages.map((message) => ({ ...message, seq: message.seq + offset }))]
+            : [...prefix, ...current.messages];
+        }
         patchSession(set, key, {
-          messages: page.messages,
+          messages,
+          liveHistoryPending: current?.liveHistoryPending && page.messages.length === 0,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
-          error: null,
+          error: current?.liveHistoryPending ? current.error : null,
           // Live "usage" events only cover fresh turns; a resumed session
           // adopts the newest usage snapshot carried by its history.
           usage:
@@ -1242,7 +1245,7 @@ export function createSessionActions(
             break;
           }
         }
-        patchSession(set, key, { messages, subagentHistory, nextBefore: before, usage, turnUsage: null, loading: false });
+        patchSession(set, key, { messages, subagentHistory, nextBefore: before, usage, turnUsage: null, loading: false, liveHistoryPending: false });
       } catch (error) {
         if (unchanged()) set({ actionError: i18n.t("chat.sessionRefreshFailed", { error: errorText(error) }) });
       } finally {

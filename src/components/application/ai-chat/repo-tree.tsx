@@ -31,6 +31,9 @@ import {
   useSessionEngineFilterView,
 } from "@/components/application/ai-chat/session-engine-filter";
 
+const SHOW_NEW_SESSION_ON_TOUCH = "[@media(hover:none)]:inline-flex [@media(pointer:coarse)]:inline-flex";
+const NEW_SESSION_TOUCH_TARGET = "[@media(hover:none)]:size-8 [@media(pointer:coarse)]:size-8";
+
 /** Streaming/unseen status dot on a thread row; renders nothing when the
  *  thread is neither streaming nor waiting to be seen. */
 function ThreadStatusDot({
@@ -421,7 +424,10 @@ function RepoHeaderRow({
         )}
       </button>
       {hasHoverActions && (
-        <span className="ml-auto hidden shrink-0 items-center gap-1.5 group-hover:inline-flex">
+        <span className={cx(
+          "ml-auto hidden shrink-0 items-center gap-1.5 group-hover:inline-flex",
+          repo.id && onNewSession && cx("group-focus-within:inline-flex", SHOW_NEW_SESSION_ON_TOUCH),
+        )}>
           {repo.id && onNewSession && (
             <button
               type="button"
@@ -431,7 +437,10 @@ function RepoHeaderRow({
                 event.stopPropagation();
                 onNewSession(repo.id!);
               }}
-              className="cursor-pointer text-foreground-icon-secondary hover:text-foreground-icon-primary"
+              className={cx(
+                "inline-flex cursor-pointer items-center justify-center text-foreground-icon-secondary hover:text-foreground-icon-primary",
+                NEW_SESSION_TOUCH_TARGET,
+              )}
             >
               <Plus className="size-4" aria-hidden />
             </button>
@@ -445,7 +454,7 @@ function RepoHeaderRow({
                 event.stopPropagation();
                 onRemove(repo.id!);
               }}
-              className="cursor-pointer text-foreground-icon-secondary hover:text-foreground-icon-primary"
+              className="hidden cursor-pointer text-foreground-icon-secondary group-hover:inline-flex hover:text-foreground-icon-primary"
             >
               <X className="size-4" aria-hidden />
             </button>
@@ -558,7 +567,11 @@ function WorktreeChildRow({
             event.stopPropagation();
             onNewSession(repo.id!);
           }}
-          className="hidden shrink-0 cursor-pointer items-center text-foreground-icon-secondary group-hover:inline-flex hover:text-foreground-icon-primary"
+          className={cx(
+            "hidden shrink-0 cursor-pointer items-center justify-center text-foreground-icon-secondary group-hover:inline-flex group-focus-within:inline-flex hover:text-foreground-icon-primary",
+            SHOW_NEW_SESSION_ON_TOUCH,
+            NEW_SESSION_TOUCH_TARGET,
+          )}
         >
           <Plus className="size-4" aria-hidden />
         </button>

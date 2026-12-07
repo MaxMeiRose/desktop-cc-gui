@@ -6,6 +6,7 @@ import { Checkbox } from "@/components/base/checkbox/checkbox";
 import type { Workspace } from "@/lib/ipc";
 import { Select, SelectItem } from "@/components/base/select/select";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
+import { isCliUpdateActive, useCliUpdateState, useUpdatingCliIds } from "@/features/settings/cli-update-state";
 import { orderEngineOptions, workspaceEngineOptions } from "./components/engine-options";
 import { useChatStore } from "./store";
 import { useWorkspaceUIHooks } from "./workspace-ui-bridge";
@@ -25,15 +26,18 @@ export function WorkspaceEngineDialog({ workspace, unavailable, onClose }: Props
   const [makeDefault, setMakeDefault] = useState(false);
   useWorkspaceUIHooks();
   const path = workspace?.path ?? unavailable?.workspacePath ?? "";
-  const options = orderEngineOptions(workspaceEngineOptions(engines, path, t), useCliNavOrder());
+  const updatingCliIds = useUpdatingCliIds();
+  const options = orderEngineOptions(workspaceEngineOptions(engines, path, t, updatingCliIds), useCliNavOrder());
   const followKey = "follow";
-  const valid = (workspace != null && selected === "") || options.some((option) => option.id === selected);
+  const valid = (workspace != null && selected === "") || options.some((option) => option.id === selected && !option.disabled);
   const label = (id: string) => t(`settings.engines.${id}`, { defaultValue: id });
 
   async function confirm() {
     if (!valid || saving) return;
     const store = useChatStore.getState();
-    if (!workspace && !workspaceEngineOptions(store.engines, path, t).some((option) => option.id === selected)) return;
+    const busy = isCliUpdateActive(useCliUpdateState.getState().tasks[selected]?.status);
+    if (!workspace && !workspaceEngineOptions(store.engines, path, t, busy ? [selected] : [])
+      .some((option) => option.id === selected && !option.disabled)) return;
     // Picking for one chat saves nothing unless the user also makes it the default.
     const target = workspace ?? (makeDefault ? store.workspaces.find((w) => w.path === path) : undefined);
     if (target) {
@@ -68,7 +72,11 @@ export function WorkspaceEngineDialog({ workspace, unavailable, onClose }: Props
           {configured && !options.some((option) => option.id === configured) && (
             <SelectItem id={configured} isDisabled>{t("chat.workspaceEngineUnavailable", { engine: label(configured) })}</SelectItem>
           )}
-          {options.map((option) => <SelectItem key={option.id} id={option.id}>{option.label}</SelectItem>)}
+          {options.map((option) => (
+            <SelectItem key={option.id} id={option.id} isDisabled={option.disabled}>
+              {option.disabled ? `${option.label} · ${option.disabledReason}` : option.label}
+            </SelectItem>
+          ))}
         </Select>
         {unavailable && (
           <Checkbox size="sm" isSelected={makeDefault} onChange={setMakeDefault} isDisabled={saving}>

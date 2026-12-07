@@ -13,11 +13,16 @@ import { useTerminalStore } from "@/features/terminal/store";
 import { ENTER, openDedicatedTerminalTab, settleTerminalBacklog, waitForSession } from "./terminalLogin";
 
 export type CliTerminalLaunch =
-  | { ok: true; terminalId: string }
+  | ({ ok: true } & CliInstallTerminalTarget)
   /** The terminal dock belongs to a workspace; none is active. */
   | { ok: false; reason: "no-workspace" }
   /** The tab opened but its PTY never became usable, or the write failed. */
   | { ok: false; reason: "terminal-unavailable" };
+
+export interface CliInstallTerminalTarget {
+  terminalId: string;
+  workspacePath: string;
+}
 
 /** Open one dedicated terminal tab and type the planned install line. Any
  * failure closes only the tab this launch created. */
@@ -43,7 +48,7 @@ export async function launchCliInstallInTerminal(line: string): Promise<CliTermi
   } catch {
     return unavailable();
   }
-  return { ok: true, terminalId: id };
+  return { ok: true, terminalId: id, workspacePath };
 }
 
 export { terminalInstallOutcome, type TerminalInstallOutcome } from "./cliInstallMarker";

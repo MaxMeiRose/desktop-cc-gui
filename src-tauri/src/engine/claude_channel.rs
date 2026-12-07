@@ -71,13 +71,15 @@ pub(super) fn apply(
     provider: &Value,
     env: &HashMap<String, String>,
     req: &SendRequest,
+    managed: bool,
 ) -> Result<(), String> {
-    stage(
+    stage_with_policy(
         built,
         provider,
         env,
         req.model.as_deref(),
         &crate::paths::app_home().join("claude-staging"),
+        managed,
     )
 }
 
@@ -89,6 +91,7 @@ pub(super) fn apply(
 /// (see provider_files).
 const PASSTHROUGH_SETTINGS_KEYS: &[&str] = &["model", "alwaysThinkingEnabled"];
 
+#[cfg(test)]
 fn stage(
     built: &mut BuiltCommand,
     provider: &Value,
@@ -96,7 +99,21 @@ fn stage(
     model: Option<&str>,
     directory: &Path,
 ) -> Result<(), String> {
+    stage_with_policy(built, provider, env, model, directory, false)
+}
+
+fn stage_with_policy(
+    built: &mut BuiltCommand,
+    provider: &Value,
+    env: &HashMap<String, String>,
+    model: Option<&str>,
+    directory: &Path,
+    managed: bool,
+) -> Result<(), String> {
     let mut settings = Map::new();
+    if managed {
+        settings.insert("disableAllHooks".into(), Value::Bool(true));
+    }
     if let Some(source) = provider.get("settingsConfig").and_then(Value::as_object) {
         for &key in PASSTHROUGH_SETTINGS_KEYS {
             if let Some(value) = source.get(key) {

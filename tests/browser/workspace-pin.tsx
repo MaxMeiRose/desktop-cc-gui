@@ -10,6 +10,7 @@ import type { Workspace } from "../../src/lib/ipc";
 
 const workspaces: Workspace[] = [
   { id: "alpha", path: "/demo/alpha", name: "Alpha 项目", lastOpenedAt: null, sortOrder: 0, groupId: null, pinned: false },
+  { id: "alpha-review", path: "/demo/alpha-review", name: "Review", lastOpenedAt: null, sortOrder: 0, groupId: null, kind: "worktree", parentId: "alpha", meta: { worktree: { branch: "review/mobile" } } },
   { id: "beta", path: "/demo/beta", name: "Beta 项目", lastOpenedAt: null, sortOrder: 1, groupId: null, pinned: true },
   { id: "design", path: "/demo/design", name: "设计稿", lastOpenedAt: null, sortOrder: 2, groupId: "team", pinned: false },
   { id: "client", path: "/demo/client", name: "客户工作台", lastOpenedAt: null, sortOrder: 3, groupId: "team", pinned: true },
@@ -19,12 +20,16 @@ useChatStore.setState({
   workspaces,
   sessions: [],
   openTabs: [],
+  active: null,
   workspaceGroups: [{ id: "team", name: "团队项目", sortOrder: 0 }],
   archivedWorkspaces: [],
   workspaceAliases: {},
 });
 
 function Fixture() {
+  const draftWorkspace = useChatStore((state) =>
+    state.active?.sessionId === null ? state.active.workspacePath : "",
+  );
   const sidebar = useChatSidebar({
     sessionById: new Map(),
     threadStreaming: [],
@@ -47,12 +52,13 @@ function Fixture() {
           <AiChatSidebar
             repos={sidebar.repos}
             sections={sidebar.sections}
+            onNewSessionInWorkspace={sidebar.handleNewSessionInWorkspace}
             onSetWorkspacePinned={sidebar.handleSetWorkspacePinned}
             onReorderWorkspaces={sidebar.handleReorderWorkspaces}
             onDropWorkspaceToSection={sidebar.handleDropWorkspaceToSection}
           />
           <div className="flex flex-1 items-center justify-center text-body-2-regular text-text-tertiary">
-            此预览仅展示侧栏交互
+            <output data-testid="draft-workspace">{draftWorkspace}</output>
           </div>
         </div>
       </div>

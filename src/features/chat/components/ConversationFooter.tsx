@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { useCliUpdating } from "@/features/settings/cli-update-state";
+import { workspaceAllowedEngines } from "../workspace-ui-bridge";
 import {
   Composer,
   StatusBar,
@@ -181,6 +183,8 @@ function FooterComposer({
 }) {
   const wide = useChatStore((s) => s.wideLayout);
   const { t } = useTranslation();
+  const updating = useCliUpdating(active?.engine);
+  const localInstall = updating && active && workspaceAllowedEngines(active.workspacePath) === null;
   // 「前置条件未满足」的原因：发送键用它做 tooltip，输入框用它顶掉那句会
   // 骗人的「Enter 发送」——那种状态下 Enter 会被 onKeyDown 的守卫直接丢弃。
   // 别复用 chat.noEngineEnabled：那句带「点击前往设置」，是给旁边那颗真会跳
@@ -189,7 +193,7 @@ function FooterComposer({
     ? t("chat.sendBlockedNoSession")
     : noEnabledEngines
       ? t("chat.sendBlockedNoEngine")
-      : undefined;
+      : localInstall ? t("chat.engineUpdating") : undefined;
   // 占位提示用输入框口吻的那句「再在这里输入」；其余情形沿用发送键的原因。
   const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
   return (
@@ -201,7 +205,7 @@ function FooterComposer({
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
       onStop={onStop}
       streaming={streaming}
-      disabled={!active || noEnabledEngines || (!draft.trim() && images.length === 0)}
+      disabled={Boolean(blockedReason) || (!draft.trim() && images.length === 0)}
       disabledReason={blockedReason}
       placeholder={blockedPlaceholder}
       inputRef={composerInputRef}

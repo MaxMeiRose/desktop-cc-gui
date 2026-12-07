@@ -19,6 +19,7 @@ import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
+import { subscribeRemoteHistoryRecovery } from "./store/remote-history";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
@@ -221,6 +222,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
 // Plugins follow the active session's provider/model through every path that
 // moves it, not only the composer pickers (session://selection-changed).
 eventTeardowns.push(
+  subscribeRemoteHistoryRecovery(useChatStore.getState, useChatStore.subscribe),
   watchSessionSelection((listener) => useChatStore.subscribe(listener)),
 );
 

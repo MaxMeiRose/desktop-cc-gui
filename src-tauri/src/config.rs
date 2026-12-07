@@ -167,6 +167,31 @@ fn is_official_provider(id: &str) -> bool {
     id.is_empty() || id == LOCAL_PROVIDER_ID || id == LEGACY_LOCAL_CONFIG_TOML_ID
 }
 
+pub(crate) fn task_provider_id(engine: &str) -> Result<String, String> {
+    let config = read_config()?;
+    let section = config.section(engine).ok_or("TASK_ENGINE_UNSUPPORTED")?;
+    let selected = section.current.as_deref().unwrap_or_default().trim();
+    if selected == DISABLED_PROVIDER_ID {
+        return Err("TASK_ENGINE_DISABLED".into());
+    }
+    if is_official_provider(selected) {
+        return Ok(LOCAL_PROVIDER_ID.into());
+    }
+    Ok(find_provider(section, selected)?
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| LOCAL_PROVIDER_ID.into()))
+}
+
+pub(crate) fn resolve_task_provider(engine: &str, id: &str) -> Result<Option<Value>, String> {
+    if is_official_provider(id) {
+        return Ok(None);
+    }
+    let config = read_config()?;
+    let section = config.section(engine).ok_or("TASK_ENGINE_UNSUPPORTED")?;
+    crate::provider_files::migrate_legacy(engine, section)?;
+    section.providers.get(id).cloned().map(Some).ok_or_else(|| "TASK_CHANNEL_UNAVAILABLE".into())
+}
+
 /// Helper to find a provider in a section by exact id or by plugin prefix/suffix match.
 /// For example, "custom_123" matches "plugin_model-switcher_custom_123",
 /// and "plugin_model-switcher_custom_123" matches "custom_123".

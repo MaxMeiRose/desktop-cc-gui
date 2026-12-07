@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { decodeRemoteFrame, notifyRemoteResync, REMOTE_PROTOCOL } from "./remote-wire";
 
 /**
  * Transport layer: identical invoke/listen surface as the Tauri IPC API, but
@@ -60,6 +61,9 @@ class WebBridge {
   private retryMs = 1000;
   private versionValue: string | null = null;
   private versionWaiters: ((v: string | null) => void)[] = [];
+  private connectedBefore = false;
+  private gzipEnabled = false;
+  private gzipRejected = false;
 
   /** Connect if needed; resolves once the socket is open. */
   private ensure(): Promise<void> {
@@ -70,10 +74,14 @@ class WebBridge {
       return this.openGate!;
     }
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(
-      `${proto}://${location.host}/ws?token=${encodeURIComponent(webToken ?? "")}`,
-    );
+    const url = new URL(`${proto}://${location.host}/ws`);
+    url.searchParams.set("token", webToken ?? "");
+    url.searchParams.set("protocol", String(REMOTE_PROTOCOL));
+    const offerGzip = !this.gzipRejected && typeof DecompressionStream === "function";
+    if (offerGzip) url.searchParams.set("encoding", "gzip");
+    const ws = new WebSocket(url.href);
     this.ws = ws;
+    this.gzipEnabled = false;
     const { promise, resolve } = Promise.withResolvers<void>();
     this.openGate = promise;
     this.openResolve = resolve;
@@ -81,14 +89,24 @@ class WebBridge {
       this.retryMs = 1000;
       resolve();
     };
-    // Frames arrive as text through the relay only after the Worker learns the
-    // frame type; until then they come back as bytes, and String(blob) is
-    // "[object Blob]" — every response was being dropped on the floor.
     ws.binaryType = "arraybuffer";
-    ws.onmessage = (e) =>
-      this.onMessage(
-        typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data as ArrayBuffer),
-      );
+    let incoming = Promise.resolve();
+    ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+      incoming = incoming.then(async () => {
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        let text: string;
+        try {
+          text = await decodeRemoteFrame(data, this.gzipEnabled);
+        } catch {
+          if (this.ws === ws) {
+            this.gzipRejected = true;
+            ws.close(4002, "Invalid remote frame");
+          }
+          return;
+        }
+        if (this.ws === ws) this.onMessage(text, offerGzip);
+      }).catch(() => console.error("Remote bridge message handler failed"));
+    };
     ws.onclose = () => this.onClose(ws);
     ws.onerror = () => {
       // onclose follows and handles the retry.
@@ -96,10 +114,13 @@ class WebBridge {
     return promise;
   }
 
-  private onMessage(text: string) {
+  private onMessage(text: string, offerGzip: boolean) {
     let msg: {
       type?: string;
       version?: string;
+      protocol?: number;
+      encoding?: string;
+      reason?: string;
       id?: unknown;
       ok?: boolean;
       payload?: unknown;
@@ -111,9 +132,13 @@ class WebBridge {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== "object") return;
     if (msg.type === "hello") {
+      this.gzipEnabled = offerGzip && msg.protocol === REMOTE_PROTOCOL && msg.encoding === "gzip";
       this.versionValue = typeof msg.version === "string" ? msg.version : null;
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
+      if (this.connectedBefore) notifyRemoteResync("reconnect");
+      this.connectedBefore = true;
       return;
     }
     if (msg.type === "response") {
@@ -126,9 +151,15 @@ class WebBridge {
       return;
     }
     if (msg.type === "event" && typeof msg.name === "string") {
-      const subs = this.listeners.get(msg.name);
-      if (subs) for (const cb of subs) cb(msg.payload);
+      this.emit(msg.name, msg.payload);
+    } else if (msg.type === "resync" && msg.reason === "event_gap") {
+      notifyRemoteResync(msg.reason);
     }
+  }
+
+  private emit(name: string, payload: unknown) {
+    const subs = this.listeners.get(name);
+    if (subs) for (const cb of subs) cb(payload);
   }
 
   private onClose(ws: WebSocket) {

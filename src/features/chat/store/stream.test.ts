@@ -91,6 +91,19 @@ describe("appendToolMessage", () => {
       effort: "high",
     });
   });
+
+  it("shows a completed call even when its start was not received", () => {
+    const h = harness();
+    appendToolMessages(h.set, "k", [
+      { text: "Read", toolCallId: "first", args: { file_path: "a.txt" } },
+      { text: "Read", toolCallId: "second", patch: true, result: "read b.txt" },
+      { text: "Read", toolCallId: "second", patch: true, result: "finished b.txt" },
+    ], null);
+    expect(h.messages().map(({ toolCallId, result }) => ({ toolCallId, result }))).toEqual([
+      { toolCallId: "first", result: undefined },
+      { toolCallId: "second", result: "finished b.txt" },
+    ]);
+  });
 });
 
 describe("applyStreamParts / settleLiveRows contract", () => {

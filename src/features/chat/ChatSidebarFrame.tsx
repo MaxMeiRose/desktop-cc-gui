@@ -8,7 +8,10 @@ import {
   type ThreadAction,
 } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { cx } from "@/utils/cx";
-import { sessionKey, type ActiveSession } from "./store";
+import { sessionKey, useChatStore, type ActiveSession } from "./store";
+import { TasksSidebar } from "./local-tasks/TasksSidebar";
+import { supportsLocalTasks, useLocalTaskFeed } from "./local-tasks/store";
+import { dismissCenterSurfaces } from "./center-surfaces";
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
@@ -85,6 +88,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  useLocalTaskFeed();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
   return (
     <>
@@ -122,6 +126,13 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         onNewBrowser={onNewBrowser}
         onOpenPlugins={onOpenPlugins}
         onOpenMission={onOpenMission}
+        extraNav={supportsLocalTasks ? <TasksSidebar
+          onSelect={(task) => {
+            if (!task.sessionId) return;
+            dismissCenterSurfaces();
+            void useChatStore.getState().selectSession(task.engine, task.sessionId, task.workspace);
+            if (window.matchMedia("(max-width: 767px)").matches) onClose();
+          }} /> : undefined}
         onReorderWorkspaces={onReorderWorkspaces}
         onDropWorkspaceToSection={onDropWorkspaceToSection}
         onCreateGroup={onCreateGroup}

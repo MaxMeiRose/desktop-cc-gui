@@ -5,6 +5,7 @@ pub mod bots;
 pub mod baidu_tongji;
 pub mod browser;
 pub mod cc_switch;
+mod chat_session;
 pub mod cli_lifecycle;
 pub mod clipboard;
 pub mod computer_use;
@@ -21,6 +22,7 @@ pub mod git;
 pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
+mod local_tasks;
 pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
@@ -184,7 +186,7 @@ pub fn run() {
             let emitters = event_sink::BroadcastEmit::new(Arc::new(app.handle().clone()));
             let state = AppState {
                 db,
-                sink: event_sink::EventSink::new(emitters.clone()),
+                sink: event_sink::EventSink::new_ordered(emitters.clone()),
                 terminal_sink: event_sink::EventSink::with_name(
                     emitters.clone(),
                     terminal::TERMINAL_OUTPUT_EVENT,
@@ -215,6 +217,7 @@ pub fn run() {
             let scan_db = Arc::clone(&state.db);
             let scan_sink = Arc::clone(&state.sink);
             app.manage(state);
+            local_tasks::init(app.handle());
             // Provider commands inject State<'_, ConfigStore> directly (not
             // via AppState), so the store must be managed as its own type —
             // otherwise every provider mutation panics with "state() called
@@ -495,6 +498,29 @@ pub fn run() {
             engine::interrupt_session,
             engine::prewarm_omp_session,
             engine::close_omp_session,
+            local_tasks::local_tasks_list,
+            local_tasks::local_tasks_mcp_settings,
+            local_tasks::local_tasks_mcp_save,
+            local_tasks::local_tasks_mcp_rotate,
+            #[cfg(windows)]
+            local_tasks::local_tasks_mcp_test,
+            local_tasks::local_tasks_mcp_disable,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_http_settings,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_http_set,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_http_issue,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_http_revoke,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_http_test,
+            #[cfg(windows)]
+            local_tasks::http::local_tasks_export_skill,
+            local_tasks::local_task_control,
+            local_tasks::local_task_stop,
+            local_tasks::local_task_stop_pending,
+            local_tasks::local_task_send,
             engine::run_activity,
             engine::close_idle_codebuddy,
             engine::live_runs,

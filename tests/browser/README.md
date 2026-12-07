@@ -14,6 +14,8 @@ synthetic projects. Right-click a project to pin or unpin it; pinned projects
 stay in their own group and show a small pin icon. Drag the folder handle to
 reorder within pinned or regular projects. The fixture uses in-memory IPC and
 does not change registered workspaces; refresh restores its initial state.
+In a touch viewport, tap the plus on Alpha or its `review/mobile` worktree;
+the readout shows the new draft's directory. With a mouse, hover the row first.
 
 Open `/tests/browser/interface-typography.html` for the real General settings
 controls with in-memory persistence. Expand Advanced and change the UI,

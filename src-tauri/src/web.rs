@@ -29,8 +29,12 @@ use uuid::Uuid;
 use crate::event_sink::Emit;
 
 mod dispatch;
+mod mobile_composer;
+mod mobile_history;
+mod wire;
 
 use self::dispatch::dispatch;
+use self::wire::{Frame, Wire};
 
 /// Managed inside AppState; holds the running server, if any.
 #[derive(Default)]
@@ -286,7 +290,7 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
     let token = settings.web_access_token.take().expect("persisted web access token");
 
     // Lagging receivers drop events rather than back-pressuring the app.
-    let (events_tx, _) = broadcast::channel::<String>(512);
+    let (events_tx, _) = broadcast::channel::<Frame>(512);
     let emit_id = state.emitters.add(Arc::new(WsEmit {
         tx: events_tx.clone(),
     }));
@@ -694,7 +698,7 @@ fn url_decode(value: &str) -> String {
 struct WebCtx {
     app: tauri::AppHandle,
     token: Arc<str>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<Frame>,
     stop: watch::Receiver<bool>,
 }
 
@@ -717,17 +721,17 @@ async fn unlock_get() -> Response {
 
 /// Pushes the sink event stream into the broadcast channel as WS frames.
 struct WsEmit {
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<Frame>,
 }
 
 impl Emit for WsEmit {
     fn emit_json(&self, name: &str, raw_json: &str) {
+        let compress = name == crate::event_sink::ENGINE_EVENT_NAME;
         let Ok(name) = serde_json::to_string(name) else {
             return;
         };
-        let _ = self.tx.send(format!(
-            "{{\"type\":\"event\",\"name\":{name},\"payload\":{raw_json}}}"
-        ));
+        let text = format!("{{\"type\":\"event\",\"name\":{name},\"payload\":{raw_json}}}");
+        let _ = self.tx.send(Frame::new(text, compress));
     }
 }
 
@@ -740,6 +744,8 @@ struct TokenQuery {
     /// the web UI rendered with no data in it.
     #[serde(default)]
     token: Option<String>,
+    protocol: Option<String>,
+    encoding: Option<String>,
 }
 
 async fn ws_handler(
@@ -756,7 +762,8 @@ async fn ws_handler(
             if token_required(&headers, peer) && supplied != &*ctx.token {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            ws.on_upgrade(move |socket| handle_socket(ctx, socket, device, relayed(&headers, peer)))
+            let wire = Wire::negotiate(q.protocol.as_deref(), q.encoding.as_deref());
+            ws.on_upgrade(move |socket| handle_socket(ctx, socket, device, relayed(&headers, peer), wire))
         }
     }
 }
@@ -771,32 +778,35 @@ struct InvokeReq {
     args: Value,
 }
 
-async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: bool) {
+async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: bool, wire: Wire) {
     // Counted for as long as this socket lives, however it ends.
     let _remote_session = RemoteSession::enter(&ctx.app, remote);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let hello = json!({"type": "hello", "version": env!("CARGO_PKG_VERSION")}).to_string();
-    if ws_tx.send(Message::Text(hello.into())).await.is_err() {
+    let mut events_rx = ctx.events.subscribe();
+    if ws_tx.send(wire.hello(env!("CARGO_PKG_VERSION"))).await.is_err() {
         return;
     }
 
     // Outbound: invoke responses (mpsc) + broadcast events, merged.
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-    let mut events_rx = ctx.events.subscribe();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
     let mut stop_writer = ctx.stop.clone();
-    tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         loop {
-            tokio::select! {
+            let message = tokio::select! {
                 msg = out_rx.recv() => match msg {
-                    Some(m) => if ws_tx.send(Message::Text(m.into())).await.is_err() { break },
+                    Some(frame) => frame,
                     None => break,
                 },
                 ev = events_rx.recv() => match ev {
-                    Ok(m) => if ws_tx.send(Message::Text(m.into())).await.is_err() { break },
+                    Ok(frame) => frame.encode(wire).await,
+                    Err(broadcast::error::RecvError::Lagged(_)) if wire != Wire::Legacy => Frame::resync().encode(wire).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = stop_writer.changed() => break,
+            };
+            if ws_tx.send(message).await.is_err() {
+                break;
             }
         }
     });
@@ -818,10 +828,16 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                         let out = out_tx.clone();
                         tokio::spawn(async move {
                             let frame = match dispatch(&app, &req.cmd, req.args).await {
-                                Ok(payload) => json!({"type": "response", "id": req.id, "ok": true, "payload": payload}),
-                                Err(error) => json!({"type": "response", "id": req.id, "ok": false, "error": error}),
+                                Ok(payload) => Frame::response(
+                                    json!({"type": "response", "id": req.id, "ok": true, "payload": payload}).to_string(),
+                                    &req.cmd,
+                                ),
+                                Err(error) => Frame::new(
+                                    json!({"type": "response", "id": req.id, "ok": false, "error": error}).to_string(),
+                                    false,
+                                ),
                             };
-                            let _ = out.send(frame.to_string()).await;
+                            let _ = out.send(frame.encode(wire).await).await;
                         });
                     }
                     // Ping/pong handled by tungstenite; ignore the rest.
@@ -830,6 +846,7 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                 }
             }
             _ = stop_reader.changed() => break,
+            _ = &mut writer => break,
             _ = approval.tick() => {
                 // Approval outlives the switch — an approved device keeps its
                 // socket with the switch off — so revocation is checked on the
@@ -846,13 +863,12 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                     .flatten()
                     .is_some_and(|d| d.approved_at.is_some());
                 if !approved {
-                    // Returning drops both halves: the writer task's channel
-                    // closes with out_tx, so the socket goes with us.
                     break;
                 }
             }
         }
     }
+    writer.abort();
 }
 
 // ==================== Static frontend ====================

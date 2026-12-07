@@ -150,6 +150,7 @@ export function PromptDialog({
 
 interface ConfirmDialogProps {
   message: string;
+  label?: string;
   danger?: boolean;
   /** Override for the confirm button's label when the action needs to be
    *  spelled out (e.g. 一并归档). */
@@ -166,6 +167,7 @@ interface ConfirmDialogProps {
 
 export function ConfirmDialog({
   message,
+  label,
   danger = false,
   confirmLabel,
   onConfirm,
@@ -175,7 +177,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const { t } = useTranslation();
   return (
-    <ModalShell onClose={onCancel}>
+    <ModalShell onClose={onCancel} label={label}>
       <p className="text-body-medium text-text-primary">{message}</p>
       {children}
       <div className="mt-4 flex justify-end gap-2">

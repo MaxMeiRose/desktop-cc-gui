@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { compareVersions } from "../packages/plugin-sdk/src/version.ts";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+test("packaged host version is compatible with plugin version checks", () => {
+  const { version } = JSON.parse(read("src-tauri/tauri.conf.json"));
+  assert.ok(compareVersions("0.0.0", version) <= 0);
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.equal(JSON.parse(read("package.json")).version, version);
+  assert.equal(read("src-tauri/Cargo.toml").match(/^version = "([^"]+)"\r?$/m)?.[1], version);
+  assert.equal(read("src-tauri/Cargo.lock").match(/^name = "ccgui-next"\r?\nversion = "([^"]+)"\r?$/m)?.[1], version);
+});
 
 test("Linux release installs the GBM development library before linking", () => {
   const workflow = read(".github/workflows/release.yml");
@@ -24,6 +34,11 @@ test("Windows MSVC embeds the manifest for library tests as well as the applicat
   assert.match(manifest, /version="6\.0\.0\.0"/);
   assert.match(manifest, /processorArchitecture="\*"/);
   assert.match(manifest, /publicKeyToken="6595b64144ccf1df"/);
+});
+
+test("Windows desktop uses the GUI subsystem in every build profile", () => {
+  const main = read("src-tauri/src/main.rs");
+  assert.match(main, /#!\[cfg_attr\(target_os = "windows", windows_subsystem = "windows"\)\]/);
 });
 
 test("Windows keeps explicit Rust coverage: release runs the lib suite, the artifact workflow compiles every target", () => {

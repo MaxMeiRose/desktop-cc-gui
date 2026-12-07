@@ -7,10 +7,16 @@ export interface EngineEventPayload {
   sessionId: string | null;
   engine: string;
   seq: number;
+  localTaskId?: string;
+  localTaskBot?: boolean;
+  workspacePath?: string;
+  remoteRequestId?: string;
+  remotePrompt?: { text: string; ts: number; images?: string[] | null };
   kind:
     | "delta"
     | "thinking"
     | "message"
+    | "local_task_prompt"
     | "session"
     | "usage"
     | "error"

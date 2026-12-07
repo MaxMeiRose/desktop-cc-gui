@@ -554,6 +554,7 @@ struct Launch {
     bin: String,
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
+    restricted_task: bool,
 }
 fn prepare_launch(
     engine: &str,
@@ -573,6 +574,8 @@ fn prepare_launch(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
     wsl: bool,
+    managed: bool,
+    restricted_task: bool,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
@@ -618,7 +621,11 @@ fn prepare_launch(
         }
     }
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-    let provider = crate::config::resolve_provider(engine, provider_id.as_deref())?;
+    let provider = if managed {
+        crate::config::resolve_task_provider(engine, provider_id.as_deref().ok_or("TASK_CHANNEL_UNAVAILABLE")?)?
+    } else {
+        crate::config::resolve_provider(engine, provider_id.as_deref())?
+    };
     let channel_env = provider
         .as_ref()
         .map(|p| crate::provider_files::channel_env(engine, p))
@@ -627,7 +634,7 @@ fn prepare_launch(
     let settings = crate::settings::read_settings().unwrap_or_default();
     let model = model
         .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
+        .or_else(|| (!managed).then(|| settings.default_models.get(engine).cloned()).flatten())
         .filter(|m| !m.trim().is_empty());
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), provider.as_ref(), &channel_env)
@@ -699,7 +706,8 @@ fn prepare_launch(
     // （远端 CLI 读不到本机 exe；只读/计划隔离要求零 MCP）。
     // 走常驻 OMP ACP 守护进程时，按需 MCP 直接在 ACP `mcpServers` 里包
     // `--mcp-lazy --`，不再写工作区 `.omp/mcp.json`。失败就保持随会话启动。
-    if !wsl
+    if !restricted_task
+        && !wsl
         && req.allowed_tools.is_none()
         && !req.no_tools
         && !codex_read_only::requested(&req)
@@ -725,7 +733,11 @@ fn prepare_launch(
     }
     let configured = match (engine, provider.as_ref()) {
         ("claude", Some(provider)) => {
-            claude_channel::apply(&mut built, provider, &channel_env, &req)
+            claude_channel::apply(&mut built, provider, &channel_env, &req, restricted_task)
+        }
+        ("claude", None) if restricted_task => {
+            built.command.args(["--settings", r#"{"disableAllHooks":true}"#]);
+            Ok(())
         }
         ("codebuddy", Some(_)) => codebuddy::apply_channel(
             &mut built,
@@ -747,6 +759,12 @@ fn prepare_launch(
         }
         return Err(error);
     }
+    if restricted_task && engine == "claude" {
+        built.command.args([
+            "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+            "--tools", "Read,Glob,Grep,AskUserQuestion",
+        ]);
+    }
     let comparison_model = (engine == "claude").then(|| {
         models::claude_comparison_model(
             req.model.as_deref().unwrap_or("default"),
@@ -762,6 +780,7 @@ fn prepare_launch(
         bin,
         built,
         engine_impl,
+        restricted_task,
     })
 }
 
@@ -846,6 +865,8 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        None,
+        false,
     )
     .await
 }
@@ -909,6 +930,8 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        None,
+        false,
     )
     .await
 }
@@ -947,6 +970,8 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        None,
+        false,
     )
     .await
 }
@@ -969,31 +994,31 @@ pub async fn send_message_inner(
     computer_use: Option<bool>,
     memory_bot: Option<String>,
 ) -> Result<SendResult, String> {
-    send_message_inner_with_sink(
+    use crate::chat_session::{self, Turn, TurnRequest};
+    chat_session::send(
         state,
-        Arc::clone(&state.sink),
-        engine,
-        workspace_path,
-        session_id,
-        prompt,
-        prompt_contributions,
-        native_compact,
-        image_paths,
-        model,
-        effort,
-        permission,
-        provider_id,
-        run_id,
-        computer_use,
-        memory_bot,
-        None,
-        false,
+        Turn::Desktop(TurnRequest {
+            engine,
+            workspace_path,
+            session_id,
+            prompt,
+            prompt_contributions,
+            native_compact,
+            image_paths,
+            model,
+            effort,
+            permission,
+            provider_id,
+            run_id,
+            computer_use,
+            memory_bot,
+        }),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_message_inner_with_sink(
+pub(crate) async fn send_message_inner_with_sink(
     state: &crate::AppState,
     sink: Arc<event_sink::EventSink>,
     engine: String,
@@ -1012,7 +1037,35 @@ async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    task_permit: Option<crate::local_tasks::state::RunPermit>,
+    observe_remote_input: bool,
 ) -> Result<SendResult, String> {
+    if task_permit.is_none() {
+        if let Some(session_id) = session_id.as_deref() {
+            crate::local_tasks::state::reject_unscoped(&state.db, Some(&engine), session_id)?;
+        }
+        if run_id.as_deref().is_some_and(|id| id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX)) {
+            return Err("MANAGED_TASK_CONTROL_REQUIRED".into());
+        }
+    }
+    let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("invalid run id".into());
+    }
+    let mut remote_input = observe_remote_input.then(|| {
+        registry::RemoteTurnInput::new(
+            &run_id,
+            &workspace_path,
+            session_id.as_deref(),
+            &prompt,
+            image_paths.as_deref(),
+        )
+    });
     // A claude process may still be alive for a background task's follow-up
     // turn on this very session. A new process would stop that task, so the
     // prompt goes into the live one instead and its events keep their run id.
@@ -1037,6 +1090,7 @@ async fn send_message_inner_with_sink(
             &state.processes,
             session_id.as_deref(),
             &prefs,
+            &mut remote_input,
             || images::claude_stdin_message(&effective, &images, &workspace),
         )
         .await?
@@ -1047,17 +1101,15 @@ async fn send_message_inner_with_sink(
             });
         }
     }
-    let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if run_id.is_empty()
-        || run_id.len() > 128
-        || !run_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        return Err("invalid run id".into());
-    }
-    let (killed, reader_abort) = reserve_chat_run(&state, session_id.as_deref(), &run_id)?;
+    let (killed, reader_abort) = reserve_chat_run(
+        state,
+        session_id.as_deref(),
+        &run_id,
+        task_permit.as_ref(),
+        remote_input,
+    )?;
     let reserved = run_id.clone();
+    let restricted_task = task_permit.as_ref().is_some_and(|permit| !permit.task.desktop_permissions);
     let result = send_reserved(
         state,
         sink,
@@ -1079,6 +1131,7 @@ async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        restricted_task,
     )
     .await;
     if result.is_err() {
@@ -1093,6 +1146,8 @@ fn reserve_chat_run(
     state: &crate::AppState,
     session_id: Option<&str>,
     run_id: &str,
+    task_permit: Option<&crate::local_tasks::state::RunPermit>,
+    remote_input: Option<registry::RemoteTurnInput>,
 ) -> Result<
     (
         Arc<std::sync::atomic::AtomicBool>,
@@ -1112,6 +1167,9 @@ fn reserve_chat_run(
             "too many concurrent runs ({MAX_CONCURRENT_RUNS}); wait for one to finish"
         ));
     }
+    if let Some(permit) = task_permit {
+        crate::local_tasks::state::claim(&state.db, permit, session_id, run_id)?;
+    }
     let entry = ChildEntry {
         child: None,
         pid: 0,
@@ -1126,6 +1184,9 @@ fn reserve_chat_run(
         map.entry(session_id.to_string()).or_insert_with(|| entry.clone());
     }
     map.insert(run_id.to_string(), entry);
+    if let Some(input) = remote_input {
+        state.processes.track_remote_turn(run_id, input);
+    }
     Ok((killed, reader_abort))
 }
 
@@ -1178,6 +1239,8 @@ pub async fn prewarm_omp_session(
                 None,
                 None,
                 None,
+                false,
+                false,
                 false,
                 false,
             )?;
@@ -1234,6 +1297,7 @@ async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
     session_id: Option<&str>,
     prefs: &registry::FollowupPrefs,
+    remote_input: &mut Option<registry::RemoteTurnInput>,
     message: impl FnOnce() -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let Some(awaiting) = session_id.and_then(|id| registry.take_awaiting_followup(id)) else {
@@ -1252,8 +1316,19 @@ async fn deliver_to_idle_followup(
         return Ok(None);
     }
     let line = message()?;
+    let observing_remote = remote_input.is_some();
+    if let Some(mut input) = remote_input.take() {
+        input.wait_for_resume = true;
+        registry.track_remote_turn(&idle_run, input);
+    }
     if registry.write_line(&idle_run, line).await.is_ok() {
         return Ok(Some(idle_run));
+    }
+    if observing_remote {
+        *remote_input = registry.take_remote_turn(&idle_run).map(|mut input| {
+            input.wait_for_resume = false;
+            input
+        });
     }
     kill_idle(registry, &idle_run).await;
     Ok(None)
@@ -1284,6 +1359,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    restricted_task: bool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -1292,14 +1368,18 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
+    let managed = run_id.starts_with(crate::local_tasks::state::BOT_RUN_PREFIX);
     let (wsl_tp, mut launch, child_search_path) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
+            if managed && wsl_tp.is_some() {
+                return Err("TASK_LOCAL_WORKSPACE_REQUIRED".into());
+            }
             // Every user-granted directory rides along as a launch argument, so
             // a grant approved mid-conversation takes effect on the next send
             // (each send is a fresh process). Tool-less runs have no file tool
             // to hand them to.
-            let additional_dirs = if no_tools {
+            let additional_dirs = if no_tools || restricted_task {
                 Vec::new()
             } else {
                 db.granted_roots().unwrap_or_default()
@@ -1322,6 +1402,8 @@ async fn send_reserved(
                 allowed_tools,
                 no_tools,
                 wsl_tp.is_some(),
+                managed,
+                restricted_task,
             )?;
             Ok((wsl_tp, launch, resolve::cli_search_path()))
         })
@@ -1763,6 +1845,7 @@ async fn send_host_stream(
             launch.built,
             killed,
             pid,
+            launch.restricted_task,
         )),
         "omp" => match omp_daemon_spec {
             Some(spec) => tokio::spawn(omp_daemon::run_daemon_turn(
@@ -1807,10 +1890,8 @@ pub async fn interrupt_run(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
 ) -> Result<bool, String> {
-    let registry = Arc::clone(&state.processes);
-    tauri::async_runtime::spawn_blocking(move || registry.kill(&session_id))
+    crate::chat_session::interrupt(&state, crate::chat_session::Interrupt::Interactive(session_id))
         .await
-        .map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub async fn interrupt_session(
@@ -1864,6 +1945,7 @@ pub async fn answer_question(
     request_id: String,
     answers: Option<Value>,
 ) -> Result<(), String> {
+    crate::local_tasks::state::allow_human_question(&state.db, &session_id)?;
     let entry = state
         .processes
         .get(&session_id)
@@ -2458,6 +2540,8 @@ mod codebuddy_launch_tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
         )
@@ -3689,7 +3773,7 @@ mod retry_lifecycle_tests {
         let mut child = idle_followup_child(&registry, "idle-run", "s-1").await;
 
         let delivered =
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), || {
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), &mut None, || {
                 Ok("{\"type\":\"user\"}".to_string())
             })
             .await
@@ -3723,13 +3807,13 @@ mod retry_lifecycle_tests {
         let registry = Arc::new(ProcessRegistry::default());
         let make = || Ok("{}".to_string());
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-1"), &test_followup_prefs(), &mut None, make)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, None, &test_followup_prefs(), &mut None, make)
                 .await
                 .unwrap(),
             None
@@ -3744,7 +3828,7 @@ mod retry_lifecycle_tests {
             .await
             .take();
         assert_eq!(
-            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), make)
+            deliver_to_idle_followup(&registry, Some("s-2"), &test_followup_prefs(), &mut None, make)
                 .await
                 .unwrap(),
             None
@@ -3765,7 +3849,7 @@ mod retry_lifecycle_tests {
             model: Some("opus".to_string()),
             ..test_followup_prefs()
         };
-        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-3"), &drifted, &mut None, || {
             panic!("the prompt must not be built for a mismatched process")
         })
         .await
@@ -3801,7 +3885,7 @@ mod retry_lifecycle_tests {
             },
         )
         .await;
-        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), || {
+        let delivered = deliver_to_idle_followup(&registry, Some("s-cu"), &test_followup_prefs(), &mut None, || {
             panic!("the prompt must not reach the computer-use process")
         })
         .await

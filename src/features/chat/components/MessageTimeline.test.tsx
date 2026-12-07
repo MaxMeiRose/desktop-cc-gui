@@ -10,7 +10,9 @@ import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
 import { EMPTY_SESSION, type SessionState } from "../store/stream";
 import { sha256Hex } from "@/lib/sha256";
+import * as clipboard from "@/lib/clipboard";
 import i18n from "@/lib/i18n";
+import { assistantVisibleText } from "./assistant-visible-text";
 
 const searchHarness = vi.hoisted(() => ({
   handlers: new Map<string, () => void>(),
@@ -399,6 +401,73 @@ describe("assistant message actions", () => {
   });
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
+
+  const citationParts = [
+    "<oai-mem-citation>",
+    "<citation_entries>",
+    "example.md:1-2|note=[example]",
+    "</citation_entries>",
+    "<rollout_ids>",
+    "01234567-89ab-cdef-0123-456789abcdef",
+    "</rollout_ids>",
+    "</oai-mem-citation>",
+  ];
+
+  it.each(["\n", " "])("renders the saved answer without a structured citation tail (%j)", async (separator) => {
+    const markdown = "已完成 **检查**🙂";
+    const raw = `${markdown}${separator}${citationParts.join(separator)}`;
+    const original = { ...reply, text: raw };
+    await act(async () => {
+      root.render(<MessageRow message={original} workspacePath="/ws" turnFinal />);
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.textContent).toContain("已完成 检查🙂");
+    expect(container.querySelector("strong")?.textContent).toBe("检查");
+    expect(container.textContent).not.toContain("oai-mem-citation");
+    expect(container.textContent).not.toContain("example.md");
+    expect(original.text).toBe(raw);
+    const copyText = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    try {
+      await act(async () => container.querySelector<HTMLButtonElement>(".message-copy-btn")?.click());
+      expect(copyText).toHaveBeenCalledWith(markdown);
+    } finally {
+      copyText.mockRestore();
+    }
+  });
+
+  it("does not expose the partial citation tail while rendering a live reply", async () => {
+    const footer = citationParts.join(" ");
+    for (const [tail, live] of [[footer.slice(0, 8), true], [footer.slice(0, -6), true], [footer, false]] as const) {
+      await act(async () => {
+        root.render(<MessageRow message={{ ...reply, text: `已完成🙂 ${tail}`, live }} workspacePath="/ws" turnFinal={!live} />);
+      });
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(container.textContent).toContain("已完成🙂");
+      expect(container.textContent).not.toContain("citation");
+      expect(container.textContent).not.toContain("example.md");
+    }
+  });
+
+  it("preserves code examples and metadata-shaped text followed by more of the answer", () => {
+    const footer = citationParts.join("\n");
+    const inline = "`sample <oai-mem-";
+    const fence = `示例：\n~~~xml\n${footer}`;
+    const embedded = `示例：\n${footer}\n\n后续说明`;
+    expect(assistantVisibleText(inline, true)).toBe(inline);
+    expect(assistantVisibleText(fence, true)).toBe(fence);
+    expect(assistantVisibleText(`${fence}\n~~~`)).toBe(`${fence}\n~~~`);
+    expect(assistantVisibleText(embedded)).toBe(embedded);
+    expect(assistantVisibleText(`~~~xml\nexample\n~~~\n\n${footer}`)).toBe("~~~xml\nexample\n~~~");
+  });
+
+  it("keeps structured examples in user messages", async () => {
+    const text = `示例：\n\n${citationParts.join("\n")}`;
+    await act(async () => {
+      root.render(<MessageRow message={{ ...reply, role: "user", text }} workspacePath="/ws" turnFinal={false} />);
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.textContent).toContain("example.md");
+  });
 
   it("keeps copy visible and offers a fork entry that is not GitBranch", async () => {
     await act(async () => {
@@ -1069,18 +1138,18 @@ describe("process run fold timing", () => {
     useChatStore.setState({ thinkingAutoCollapse: true });
   });
 
-  it("keeps a running process open and folds it only when answer text follows", async () => {
+  it("starts live and saved process groups folded and honors an explicit toggle", async () => {
     const messages: Message[] = [
       { seq: 1, role: "user", text: "做一下", ts: null },
       { seq: 2, role: "thinking", text: "先看文件", ts: null, live: true },
       { seq: 3, role: "tool", text: "Read", ts: null },
     ];
-    const renderSession = async (next: Message[]) => {
+    const renderSession = async (next: Message[], streaming = true) => {
       await act(async () => {
         root.render(
           <MessageTimeline
-            session={{ ...EMPTY_SESSION, messages: next, streaming: true }}
-            streaming
+            session={{ ...EMPTY_SESSION, messages: next, streaming }}
+            streaming={streaming}
             onLoadEarlier={() => {}}
             workspacePath="/ws"
           />,
@@ -1090,36 +1159,37 @@ describe("process run fold timing", () => {
     const header = () => container.querySelector("button[aria-expanded]");
 
     await renderSession(messages);
+    expect(header()!.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).not.toContain("先看文件");
+    await act(async () => { (header() as HTMLButtonElement).click(); });
     expect(header()!.getAttribute("aria-expanded")).toBe("true");
     expect(container.textContent).toContain("先看文件");
+    expect(container.textContent).toContain("Read");
 
     // Thinking settled at the tool boundary, but no answer text yet: keep open.
-    await renderSession([...messages.slice(0, 2), { ...messages[2] }]);
+    await renderSession([messages[0], { ...messages[1], live: false }, messages[2]]);
     expect(header()!.getAttribute("aria-expanded")).toBe("true");
     expect(container.textContent).toContain("先看文件");
 
-    // Assistant text appears after the run: now fold.
     await renderSession([
       ...messages,
       { seq: 4, role: "assistant", text: "答复", ts: null, live: true },
     ]);
-    expect(header()!.getAttribute("aria-expanded")).toBe("false");
+    expect(header()!.getAttribute("aria-expanded")).toBe("true");
     expect(container.textContent).toContain("答复");
 
-    // The next turn's process run opens; the previous turn's answer text must
-    // not keep marking the new run as answered.
     await renderSession([
       ...messages,
       { seq: 4, role: "assistant", text: "答复", ts: null },
       { seq: 5, role: "user", text: "再改一下", ts: null },
       { seq: 6, role: "thinking", text: "第二轮分析", ts: null, live: true },
-    ]);
+    ], false);
     expect(
       [...container.querySelectorAll("button[aria-expanded]")].map((button) =>
         button.getAttribute("aria-expanded"),
       ),
-    ).toEqual(["false", "true"]);
-    expect(container.textContent).toContain("第二轮分析");
+    ).toEqual(["true", "false"]);
+    expect(container.textContent).not.toContain("第二轮分析");
   });
 });
 

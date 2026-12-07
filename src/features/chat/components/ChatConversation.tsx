@@ -23,9 +23,12 @@ import type { SessionState } from "../store/stream";
 
 import { MessageTimeline } from "./MessageTimeline";
 import { ConversationFooter } from "./ConversationFooter";
+import { TaskInputArea } from "../local-tasks/TaskComposer";
+import { useLocalTasks } from "../local-tasks/store";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
+import { useUpdatingCliIds } from "@/features/settings/cli-update-state";
 import { ErrorBanner } from "./ErrorBanner";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
@@ -315,9 +318,10 @@ function useConversationMenus({
   // 顺序跟随设置页 CLI 管理栏的拖拽排序(同一份 localStorage);设置页里
   // 拖动时这里通过 useCliNavOrder 的 change 事件同步更新。
   const cliNavOrder = useCliNavOrder();
+  const updatingCliIds = useUpdatingCliIds();
   const cliOptions = useMemo(
-    () => orderEngineOptions(filterEngineOptions(engines, allowedEngines, t), cliNavOrder),
-    [engines, allowedEngines, t, cliNavOrder],
+    () => orderEngineOptions(filterEngineOptions(engines, allowedEngines, t, updatingCliIds), cliNavOrder),
+    [engines, allowedEngines, t, cliNavOrder, updatingCliIds],
   );
   // Every CLI is switched off in settings: swap the picker for a placeholder
   // that deep-links to the CLI config page.
@@ -456,6 +460,8 @@ export const ChatConversation = memo(function ChatConversation({
   );
   const hasSession = useChatStore((s) => key in s.bySession);
   const draft = useChatStore((s) => s.drafts[key] ?? "");
+  const localTask = useLocalTasks((state) => active?.sessionId ? state.bySession[key] : undefined);
+  const focusComposer = useCallback(() => composerInputRef.current?.focus(), [composerInputRef]);
   const sendShortcut = useChatStore((s) => s.sendShortcut);
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
   const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
@@ -608,6 +614,7 @@ export const ChatConversation = memo(function ChatConversation({
     active,
     sessionKey: key,
     streaming,
+    localTask,
     images,
     clearImages,
     importImageFiles,
@@ -674,6 +681,8 @@ export const ChatConversation = memo(function ChatConversation({
         onLoadEarlier={handleLoadEarlier}
       />
 
+      <TaskInputArea task={localTask} draft={draft} hasAttachments={images.length > 0 || Object.keys(previews).length > 0}
+        submitting={streaming && localTask?.runOwner !== "bot"} focusComposer={focusComposer}>
       <ConversationFooter
         active={active}
         workspaces={workspaces}
@@ -694,12 +703,12 @@ export const ChatConversation = memo(function ChatConversation({
         onSubmit={submit}
         sendShortcut={sendShortcut}
         onStop={handleStop}
-        streaming={streaming}
+        streaming={streaming || Boolean(localTask?.runId)}
         noEnabledEngines={noEnabledEngines}
         composerInputRef={composerInputRef}
         addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
+        cliMenu={localTask ? undefined : <>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
+        permissionMenu={localTask ? undefined : permissionMenu}
         supportsImages={supportsImages}
         onPasteImages={pasteImages}
         onPastePaths={active ? handleDroppedPaths : undefined}
@@ -713,6 +722,7 @@ export const ChatConversation = memo(function ChatConversation({
         onBranchSelect={handleBranchSelect}
         startNewChat={startNewChat}
       />
+      </TaskInputArea>
 
     </SessionScope>
   );

@@ -2,7 +2,7 @@ use super::{parse_session_file, Message, ParsedSession, SessionMeta};
 use base64::Engine as _;
 use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -55,10 +55,8 @@ fn mutate_sessions(
     Ok(())
 }
 
-fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
-    query_rows(
-        db,
-        "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
+const VISIBLE_SESSION_LIST: &str =
+    "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
                 m.model, e.effort, p.provider_id
          FROM sessions s
@@ -68,31 +66,127 @@ fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
          WHERE NOT EXISTS (
              SELECT 1 FROM session_archives a
              WHERE a.engine = s.engine AND a.session_id = s.session_id
-         )
-         ORDER BY COALESCE(s.updated_at, 0) DESC",
-        |r| {
-            Ok(SessionMeta {
-                engine: r.get(0)?,
-                session_id: r.get(1)?,
-                workspace_path: r.get(2)?,
-                file_path: r.get(3)?,
-                file_size: r.get(4)?,
-                file_mtime_ms: r.get(5)?,
-                title: r.get(6)?,
-                preview: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
-                message_count: r.get(10)?,
-                pinned: r.get::<_, i64>(11)? != 0,
-                custom_title: r.get(12)?,
-                model: r.get(13)?,
-                effort: r.get(14)?,
-                provider: r.get(15)?,
-                remote: None,
-                remote_path: None,
-            })
-        },
+         )";
+
+fn read_session_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
+    Ok(SessionMeta {
+        engine: row.get(0)?,
+        session_id: row.get(1)?,
+        workspace_path: row.get(2)?,
+        file_path: row.get(3)?,
+        file_size: row.get(4)?,
+        file_mtime_ms: row.get(5)?,
+        title: row.get(6)?,
+        preview: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        message_count: row.get(10)?,
+        pinned: row.get::<_, i64>(11)? != 0,
+        custom_title: row.get(12)?,
+        model: row.get(13)?,
+        effort: row.get(14)?,
+        provider: row.get(15)?,
+        remote: None,
+        remote_path: None,
+    })
+}
+
+fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
+    query_rows(
+        db,
+        &format!("{VISIBLE_SESSION_LIST} ORDER BY COALESCE(s.updated_at, 0) DESC"),
+        read_session_meta,
     )
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceSessionCursor {
+    updated_at: i64,
+    engine: String,
+    session_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceSessionPage {
+    sessions: Vec<SessionMeta>,
+    next_cursor: Option<WorkspaceSessionCursor>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MobileSessionInfo {
+    model: Option<String>,
+    effort: Option<String>,
+    mobile_permission_mode: &'static str,
+}
+
+pub(crate) fn mobile_session_info_from(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: Option<&str>,
+) -> Result<MobileSessionInfo, String> {
+    let driver = crate::engine::engine_by_id(engine).ok_or_else(|| "unknown engine".to_owned())?;
+    let session = match session_id {
+        Some(session_id) => session_meta_by_id(db, engine, session_id)?,
+        None => None,
+    };
+    let (model, effort) = session.map_or((None, None), |row| (row.model, row.effort));
+    Ok(MobileSessionInfo {
+        model,
+        effort,
+        mobile_permission_mode: driver.resolve_permission(None),
+    })
+}
+
+fn workspace_list_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let trimmed = path.trim_end_matches('/');
+    if path.as_bytes().get(1) == Some(&b':') {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn workspace_sessions_from(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    after: Option<WorkspaceSessionCursor>,
+    limit: Option<usize>,
+) -> Result<WorkspaceSessionPage, String> {
+    let key = workspace_list_key(workspace_path);
+    if !db.workspace_paths()?.iter().any(|path| workspace_list_key(path) == key) {
+        return Err("workspace is not registered".into());
+    }
+    let paths = query_rows(db, "SELECT DISTINCT workspace_path FROM sessions", |row| row.get::<_, String>(0))?;
+    let paths: Vec<_> = paths.into_iter().filter(|path| workspace_list_key(path) == key).collect();
+    let paths = serde_json::to_string(&paths).map_err(|error| error.to_string())?;
+    let limit = limit.unwrap_or(20).clamp(1, 50);
+    let conn = db.read();
+    let mut stmt = conn.prepare(&format!(
+        "{VISIBLE_SESSION_LIST}
+         AND s.workspace_path IN (SELECT value FROM json_each(?1))
+         AND (?2 IS NULL OR (COALESCE(s.updated_at, s.created_at, 0), s.engine, s.session_id) < (?2, ?3, ?4))
+         ORDER BY COALESCE(s.updated_at, s.created_at, 0) DESC, s.engine DESC, s.session_id DESC
+         LIMIT ?5"
+    )).map_err(|error| error.to_string())?;
+    let mut sessions = stmt.query_map(rusqlite::params![
+        paths, after.as_ref().map(|cursor| cursor.updated_at),
+        after.as_ref().map(|cursor| &cursor.engine), after.as_ref().map(|cursor| &cursor.session_id),
+        (limit + 1) as i64,
+    ], read_session_meta).map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    let next_cursor = if sessions.len() > limit {
+        sessions.pop();
+        sessions.last().map(|session| WorkspaceSessionCursor {
+            updated_at: session.updated_at.or(session.created_at).unwrap_or(0),
+            engine: session.engine.clone(),
+            session_id: session.session_id.clone(),
+        })
+    } else { None };
+    Ok(WorkspaceSessionPage { sessions, next_cursor })
 }
 
 #[tauri::command]
@@ -1918,6 +2012,7 @@ fn remove_workspace_blocking(db: &crate::db::Db, id: &str) -> Result<(), String>
     tx.execute("DELETE FROM workspaces WHERE id=?1", rusqlite::params![id])
         .map_err(|e| e.to_string())?;
     if let Some(path) = path {
+        crate::local_tasks::state::revoke_in(&tx, &path).map_err(|e| e.to_string())?;
         // Same cleanup as delete_session: these identities are scoped to
         // sessions that no longer exist. Remote sessions have no `sessions`
         // row, so the workspace the frame was accepted in is matched directly
@@ -1994,6 +2089,61 @@ mod tests {
         assert!(db.accepted_internal_frame_index().unwrap().0.is_empty());
         drop(db);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mobile_session_info_exposes_recorded_model_and_the_mobile_send_default() {
+        let home = scratch_dir("mobile-session-info");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+             VALUES ('codex', 'phone', '/workspace', 'phone.jsonl', 0, 0, 'Phone')", [],
+        ).unwrap();
+        db.remember_session_model("codex", "phone", "recorded-model", 1).unwrap();
+        db.remember_session_effort("codex", "phone", "high", 2).unwrap();
+        let existing = mobile_session_info_from(&db, "codex", Some("phone")).unwrap();
+        assert_eq!(existing.model.as_deref(), Some("recorded-model"));
+        assert_eq!(existing.effort.as_deref(), Some("high"));
+        assert_eq!(existing.mobile_permission_mode, "auto");
+        let draft = mobile_session_info_from(&db, "codex", None).unwrap();
+        assert!(draft.model.is_none() && draft.effort.is_none());
+        assert_eq!(draft.mobile_permission_mode, "auto");
+        assert!(mobile_session_info_from(&db, "definitely-unknown", None).is_err());
+    }
+
+    #[test]
+    fn workspace_session_pages_are_scoped_and_stable_with_tied_timestamps() {
+        let home = scratch_dir("workspace-sessions-page");
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let root = "D:\\Work\\Root";
+        {
+            let conn = db.0.lock();
+            conn.execute("INSERT INTO workspaces(id, path, name) VALUES('workspace', ?1, 'Root')", [root]).unwrap();
+            for (engine, id, workspace, updated, created) in [
+                ("codex", "newest", root, Some(200), 10),
+                ("claude", "tied", "d:/work/ROOT/", Some(200), 10),
+                ("codex", "earlier", root, None, 100),
+                ("codex", "archived", root, Some(300), 10),
+                ("codex", "other", "D:/Work/Root/Child", Some(400), 10),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title, updated_at, created_at)
+                     VALUES(?1, ?2, ?3, ?2, 0, 0, ?2, ?4, ?5)",
+                    rusqlite::params![engine, id, workspace, updated, created],
+                ).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO session_archives(engine, session_id, workspace_path, snapshot_json, archived_at)
+                 VALUES ('codex', 'archived', ?1, '{}', 1)", [root],
+            ).unwrap();
+        }
+        let first = workspace_sessions_from(&db, root, None, Some(1)).unwrap();
+        assert_eq!(first.sessions[0].session_id, "newest");
+        let second = workspace_sessions_from(&db, root, first.next_cursor, Some(1)).unwrap();
+        assert_eq!(second.sessions[0].session_id, "tied");
+        let last = workspace_sessions_from(&db, root, second.next_cursor, Some(1)).unwrap();
+        assert_eq!(last.sessions[0].session_id, "earlier");
+        assert!(last.next_cursor.is_none());
     }
 
     #[test]

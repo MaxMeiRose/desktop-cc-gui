@@ -246,7 +246,7 @@ pub(super) fn validate_config(response: &Value, isolated_home: &Path) -> Result<
     Ok(())
 }
 
-fn no_exec_policy(config_file: &Path) -> bool {
+pub(super) fn no_exec_policy(config_file: &Path) -> bool {
     if !config_file.is_absolute() {
         return false;
     }

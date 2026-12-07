@@ -53,6 +53,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   onNewBrowser,
   onOpenPlugins,
   onOpenMission,
+  extraNav,
   onReorderWorkspaces,
   onThreadAction,
   onCopyThreadId,
@@ -113,6 +114,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   onOpenPlugins?: () => void;
   /** 任务工作台入口（原生中心页签；替换原「自动化」占位项）。 */
   onOpenMission?: () => void;
+  extraNav?: React.ReactNode;
   onOpenSettings?: () => void;
   onClose?: () => void;
   flat?: boolean;
@@ -190,6 +192,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
             onOpenPlugins={onOpenPlugins}
             onOpenMission={onOpenMission}
           />
+          {extraNav}
 
           <SessionEngineFilterContext.Provider value={engineFilter}>
             <WorkspaceSection

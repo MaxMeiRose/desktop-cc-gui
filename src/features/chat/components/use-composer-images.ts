@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
 import { fileName } from "@/features/files/store";
 import { dataUrlBytes, imageDimensions } from "@/utils/image-meta";
+import { holdTaskInput } from "../local-tasks/control-lease";
 import { useChatStore } from "../store";
 import {
   EMPTY_ATTACHMENTS,
@@ -167,11 +168,17 @@ export function useComposerImages(sessionKey: string): ComposerImages {
         const ext = file.type.split("/")[1]?.toLowerCase() ?? "png";
         if (!IMAGE_EXTENSIONS.includes(ext)) continue;
         const name = file.name || `pasted-image.${ext}`;
+        const release = holdTaskInput(sessionKey);
         const reader = new FileReader();
+        reader.onerror = release;
+        reader.onabort = release;
         reader.onload = () => {
           const dataUrl = typeof reader.result === "string" ? reader.result : "";
           const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-          if (!base64) return;
+          if (!base64) {
+            release();
+            return;
+          }
           ipc
             .savePastedImage(base64, ext)
             .then((path) => {
@@ -186,12 +193,13 @@ export function useComposerImages(sessionKey: string): ComposerImages {
                 }),
                 since,
               ),
-            );
+            )
+            .finally(release);
         };
         reader.readAsDataURL(file);
       }
     },
-    [keySeq, t, update, loadPreview],
+    [keySeq, t, update, loadPreview, sessionKey],
   );
 
   /** Import user-picked image files: copy them into the app sandbox (picked
@@ -208,6 +216,7 @@ export function useComposerImages(sessionKey: string): ComposerImages {
         return;
       }
       const since = keySeq;
+      const release = holdTaskInput(sessionKey);
       ipc
         .importAttachments(paths)
         .then((imported) => {
@@ -224,9 +233,10 @@ export function useComposerImages(sessionKey: string): ComposerImages {
             }),
             since,
           ),
-        );
+        )
+        .finally(release);
     },
-    [keySeq, t, update, loadPreview],
+    [keySeq, t, update, loadPreview, sessionKey],
   );
 
   return useMemo(

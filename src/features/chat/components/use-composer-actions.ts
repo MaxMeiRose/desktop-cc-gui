@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
+import { ipc, type LocalTask } from "@/lib/ipc";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import {
@@ -11,8 +12,12 @@ import {
   computerUseRefusalKey,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
+import { holdTaskInput } from "../local-tasks/control-lease";
+import { useLocalTasks } from "../local-tasks/store";
 import { recordPrompt } from "../prompt-history";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
+import { isCliUpdateActive, useCliUpdateState } from "@/features/settings/cli-update-state";
+import { workspaceAllowedEngines } from "../workspace-ui-bridge";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
  * bridge, so ChatConversation stays a composition layer. */
@@ -20,6 +25,7 @@ export function useComposerActions({
   active,
   sessionKey,
   streaming,
+  localTask,
   images,
   clearImages,
   importImageFiles,
@@ -28,6 +34,7 @@ export function useComposerActions({
 }: {  active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
+  localTask?: LocalTask;
   images: string[];
   clearImages: () => void;
   importImageFiles: (paths: string[], supported: boolean) => void;
@@ -62,6 +69,24 @@ export function useComposerActions({
   const submit = useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      if (isCliUpdateActive(useCliUpdateState.getState().tasks[active.engine]?.status)
+        && workspaceAllowedEngines(active.workspacePath) === null) return;
+      if (localTask) {
+        if (localTask.controller !== "human" || localTask.runId || streaming
+          || useLocalTasks.getState().returning[localTask.id]) return;
+        const draftAtSend = useChatStore.getState().drafts[sessionKey];
+        const attachmentsAtSend = useChatStore.getState().composerAttachments[sessionKey];
+        void send(value, images, {
+          localTask: { taskId: localTask.id, revision: localTask.revision },
+          onStarted: () => {
+            recordPrompt(value);
+            const current = useChatStore.getState();
+            if (current.drafts[sessionKey] === draftAtSend) setDraft(sessionKey, "");
+            if (current.composerAttachments[sessionKey] === attachmentsAtSend) clearImages();
+          },
+        }, active).catch(() => setSessionError(sessionKey, t("localTasks.controlFailed")));
+        return;
+      }
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -127,7 +152,7 @@ export function useComposerActions({
       }
       void send(value, images, undefined, active);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, localTask, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
@@ -186,12 +211,24 @@ export function useComposerActions({
   // "Add → Files and folders": native multi-picker.
   const handleAddAttachments = useCallback(() => {
     void (async () => {
-      const picked = await pickFiles(t("chat.addFilesFolders"));
-      routeIncomingPaths(picked);
+      const release = holdTaskInput(sessionKey);
+      try {
+        const picked = await pickFiles(t("chat.addFilesFolders"));
+        routeIncomingPaths(picked);
+      } finally {
+        release();
+      }
     })();
-  }, [t, routeIncomingPaths]);
+  }, [t, routeIncomingPaths, sessionKey]);
 
-  const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
+  const handleStop = useCallback(() => {
+    if (!localTask) {
+      void interrupt(active);
+      return;
+    }
+    void ipc.localTaskStop({ taskId: localTask.id, revision: localTask.revision })
+      .catch(() => setSessionError(sessionKey, t("localTasks.controlFailed")));
+  }, [interrupt, active, localTask, sessionKey, setSessionError, t]);
   const handlePickSkills = useCallback(
     () => composerInputRef.current?.openSlashPicker(),
     [composerInputRef],

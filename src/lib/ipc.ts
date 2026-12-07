@@ -489,6 +489,80 @@ export interface SendResult {
   sessionId: string | null;
 }
 
+export const LOCAL_TASK_ENGINES = ["claude", "codex", "omp", "pi", "opencode"] as const;
+export type LocalTaskEngine = (typeof LOCAL_TASK_ENGINES)[number];
+
+export interface LocalTaskMcpPolicy {
+  allWorkspaces: boolean;
+  workspaceIds: string[];
+  engines: Partial<Record<LocalTaskEngine, Record<string, string[]>>>;
+}
+
+export interface LocalTaskMcpSettings {
+  policy: LocalTaskMcpPolicy | null;
+  fingerprint: string | null;
+  legacyEnabled?: boolean;
+  address: string | null;
+  pipeId?: string | null;
+  helper: string | null;
+  serviceError: string | null;
+  channels: Partial<Record<LocalTaskEngine, Array<{ id: string; name: string }>>>;
+  workspaceIds: string[];
+}
+
+export interface LocalTaskMcpConfig {
+  mcpServers: { "ccgui-tasks": { command: string; env: { CCGUI_TASK_PIPE_ID: string; CCGUI_TASK_TOKEN: string } } };
+}
+
+export interface LocalTaskHttpClient {
+  id: string;
+  label: string;
+  fingerprint: string;
+}
+
+export interface LocalTaskHttpSettings {
+  enabled: boolean;
+  port: number;
+  running: boolean;
+  clients: LocalTaskHttpClient[];
+  error: string | null;
+}
+
+export interface LocalTaskHttpCredential {
+  client: LocalTaskHttpClient;
+  token: string;
+}
+
+export interface LocalTask {
+  id: string;
+  engine: LocalTaskEngine;
+  providerId: string;
+  model: string | null;
+  reportedModel: string | null;
+  workspace: string;
+  title: string;
+  sessionId: string | null;
+  controller: "bot" | "human";
+  revision: number;
+  status: "starting" | "running" | "waiting" | "stopping" | "ready" | "interrupted" | "failed";
+  runId: string | null;
+  runOwner: "bot" | "human" | null;
+  updatedAt: number;
+}
+
+export interface LocalTaskControl {
+  taskId: string;
+  revision: number;
+}
+
+interface PromptContribution {
+  id: string;
+  content: string;
+  placement: "system-tail" | "request-tail";
+  visibility: "internal";
+  persistence: "turn" | "session";
+}
+
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本
  *  写好 + `sessions` 行登记完成），前端直接按 `targetSessionId` 打开即可。 */
 export interface ForkPlan {
@@ -1621,13 +1695,7 @@ export const ipc = {
     workspacePath: string;
     sessionId: string | null;
     prompt: string;
-    promptContributions: Array<{
-      id: string;
-      content: string;
-      placement: "system-tail" | "request-tail";
-      visibility: "internal";
-      persistence: "turn" | "session";
-    }>;
+    promptContributions: PromptContribution[];
     /** ccgui 自己拦下来的 `/compact`（底部按钮或内置 app 命令）：OMP 改走
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
@@ -1657,6 +1725,29 @@ export const ipc = {
   /** 关闭常驻 OMP ACP 守护进程中的空闲会话句柄（释放内存，不影响守护进程与其他会话）。 */
   closeOmpSession: (sessionId: string) =>
     invoke<void>("close_omp_session", { sessionId }),
+  localTasksList: () => invoke<LocalTask[]>("local_tasks_list"),
+  localTasksMcpSettings: () => invoke<LocalTaskMcpSettings>("local_tasks_mcp_settings"),
+  localTasksMcpSave: (policy: LocalTaskMcpPolicy) => invoke<void>("local_tasks_mcp_save", { policy }),
+  localTasksMcpRotate: () => invoke<LocalTaskMcpConfig>("local_tasks_mcp_rotate"),
+  localTasksMcpTest: (token: string) => invoke<void>("local_tasks_mcp_test", { token }),
+  localTasksMcpDisable: () => invoke<void>("local_tasks_mcp_disable"),
+  localTasksHttpSettings: () => invoke<LocalTaskHttpSettings>("local_tasks_http_settings"),
+  localTasksHttpSet: (enabled: boolean, port: number) => invoke<LocalTaskHttpSettings>("local_tasks_http_set", { enabled, port }),
+  localTasksHttpIssue: (label: string, replaceId?: string) =>
+    invoke<LocalTaskHttpCredential>("local_tasks_http_issue", { label, replaceId: replaceId ?? null }),
+  localTasksHttpRevoke: (id: string) => invoke<void>("local_tasks_http_revoke", { id }),
+  localTasksHttpTest: (token: string) => invoke<void>("local_tasks_http_test", { token }),
+  localTasksExportSkill: (title: string) => invoke<string | null>("local_tasks_export_skill", { title }),
+  localTaskControl: (control: LocalTaskControl, takeOver: boolean) =>
+    invoke<LocalTask>("local_task_control", { ...control, takeOver }),
+  localTaskStop: (control: LocalTaskControl) => invoke<LocalTask>("local_task_stop", { ...control }),
+  localTaskStopPending: (taskId: string, runId: string) => invoke<LocalTask>("local_task_stop_pending", { taskId, runId }),
+  localTaskSend: (control: LocalTaskControl, runId: string, prompt: string, options: {
+    promptContributions: PromptContribution[];
+    imagePaths: string[] | null;
+    effort?: string | null;
+    permission?: string | null;
+  }) => invoke<SendResult>("local_task_send", { ...control, runId, prompt, options }),
   closeIdleCodeBuddy: (sessionId: string) =>
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>

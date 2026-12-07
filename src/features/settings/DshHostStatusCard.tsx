@@ -4,7 +4,6 @@ import { Button } from "@/components/base/buttons/button";
 import type { DshHostStatus } from "@/lib/ipc";
 import { openExternal } from "@/lib/platform";
 import { cx } from "@/utils/cx";
-import { CliUpdateDialog } from "./CliUpdateDialog";
 import type { DshHostSectionState, HostState } from "./useDshHost";
 
 const DOT_CLASS: Record<HostState, string> = {
@@ -165,7 +164,6 @@ export function DshHostStatusCard({ dsh }: { dsh: DshHostSectionState }) {
           <HostActions dsh={dsh} statusTitle={statusTitle} />
         </div>
       </div>
-      <CliUpdateDialog engine="dsh" flow={dsh.updateFlow} />
     </div>
   );
 }

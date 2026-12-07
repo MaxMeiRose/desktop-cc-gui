@@ -2,6 +2,7 @@ import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
+import { useLocalTasks } from "../local-tasks/store";
 import {
   dedupeTabs,
   persistTabs,
@@ -252,9 +253,10 @@ export function createMessagingActions(
     // write instead of the session's history.
     // The session's own model, not the engine default: continuing a
     // conversation keeps running the model that conversation uses.
-    const model =
-      resolveSessionModel(tab, get().bySession[key], get().models[engine]) ||
-      null;
+    const task = options?.localTask ? useLocalTasks.getState().bySession[key] : undefined;
+    const model = options?.localTask
+      ? task?.model ?? task?.reportedModel ?? null
+      : resolveSessionModel(tab, get().bySession[key], get().models[engine]) || null;
     // Remember what this session runs, spelled as the picker spells it: the
     // engine's own transcript keeps only the bare model name, so this record
     // is what a restart or another client reads back (see
@@ -284,8 +286,9 @@ export function createMessagingActions(
         rememberEffortForRun(key, effort);
       }
     }
-    const provider =
-      resolveSessionProvider(
+    const provider = options?.localTask
+      ? task?.providerId ?? null
+      : resolveSessionProvider(
         tab,
         get().bySession[key],
         get().providers[engine],
@@ -301,7 +304,7 @@ export function createMessagingActions(
     }
     // Optimistic user message.
     const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-    const hookRunId = newId();
+    const hookRunId = options?.localTask ? `local-task-${newId()}` : newId();
     const previousSend = pendingSends.get(key);
     if (previousSend) previousSend.cancelled = true;
     const pendingSend = { cancelled: false, runId: hookRunId };
@@ -418,7 +421,12 @@ export function createMessagingActions(
         workspace,
         occurredAt: new Date().toISOString(),
       });
-      const result = await ipc.sendMessage({
+      const result = options?.localTask
+        ? await ipc.localTaskSend(options.localTask, requestedRunId, prompt, {
+            promptContributions, imagePaths: images.length ? images : null, effort,
+            permission: effectivePermission(get().engines, engine, get().permission),
+          })
+        : await ipc.sendMessage({
         runId: requestedRunId,
         engine,
         workspacePath: tab.workspacePath,

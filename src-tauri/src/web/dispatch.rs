@@ -3,6 +3,7 @@ use serde_json::Value;
 use tauri::Manager;
 
 use super::{web_access_status, web_device_revoke, web_devices};
+use crate::chat_session::{self, Turn};
 
 // ==================== Command dispatch ====================
 
@@ -142,31 +143,6 @@ struct UpdateSettingsArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SendMessageArgs {
-    run_id: Option<String>,
-    engine: String,
-    workspace_path: String,
-    session_id: Option<String>,
-    prompt: String,
-    #[serde(default)]
-    prompt_contributions: Vec<crate::engine::PromptContribution>,
-    /// ccgui 内置 `/compact`：OMP 走原生 compact RPC 命令。默认值让旧客户端保持可用。
-    #[serde(default)]
-    native_compact: Option<bool>,
-    image_paths: Option<Vec<String>>,
-    model: Option<String>,
-    effort: Option<String>,
-    permission: Option<String>,
-    provider_id: Option<String>,
-    /// Desktop-only feature; default keeps older web clients compatible.
-    #[serde(default)]
-    computer_use: Option<bool>,
-    /// 记忆工具挂载（memory/mcp.rs）：默认值让旧客户端保持可用。
-    #[serde(default)]
-    memory_bot: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SessionIdArgs {
     session_id: String,
 }
@@ -267,6 +243,24 @@ struct LoadSessionPageArgs {
     limit: Option<usize>,
     before_seq: Option<i64>,
     force_reload: Option<bool>,
+    mobile_text_bytes: Option<usize>,
+    mobile_page_bytes: Option<usize>,
+    mobile_history_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSessionsArgs {
+    workspace_path: String,
+    after: Option<crate::history::reader::WorkspaceSessionCursor>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileSessionInfoArgs {
+    engine: String,
+    session_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +278,9 @@ struct LoadRemoteSessionPageArgs {
     limit: Option<usize>,
     before_seq: Option<i64>,
     force_reload: Option<bool>,
+    mobile_text_bytes: Option<usize>,
+    mobile_page_bytes: Option<usize>,
+    mobile_history_revision: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -671,13 +668,6 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
     .then(|| format!("{DESKTOP_ONLY_PREFIX}{cmd} is only available on the desktop"))
 }
 
-/// Remote sends never mount the computer-use driver: screen capture and input
-/// injection need someone at the machine, and the global Esc stop only arms
-/// for sends made on the desktop.
-fn remote_computer_use(_requested: Option<bool>) -> Option<bool> {
-    None
-}
-
 /// A remote settings write keeps everything that decides who can reach the
 /// desktop — and the analytics switch, which is desktop-only too — at the
 /// desktop's current values. Ordinary preferences still follow the client.
@@ -812,25 +802,11 @@ pub(super) async fn dispatch(
         }
         // engine
         "send_message" => {
-            let a: SendMessageArgs = parse_args(&raw)?;
-            ser(crate::engine::send_message(
-                app.state(),
-                a.engine,
-                a.workspace_path,
-                a.session_id,
-                a.prompt,
-                a.prompt_contributions,
-                a.native_compact,
-                a.image_paths,
-                a.model,
-                a.effort,
-                a.permission,
-                a.provider_id,
-                a.run_id,
-                remote_computer_use(a.computer_use),
-                a.memory_bot,
-            )
-            .await)
+            let request = parse_args(&raw)?;
+            if raw.get("mobileComposer").and_then(Value::as_bool) == Some(true) {
+                super::mobile_composer::validate_permission(&request)?;
+            }
+            ser(chat_session::send(&app.state(), Turn::Remote(request)).await)
         }
         "close_idle_codebuddy" => {
             let a: SessionIdArgs = parse_args(&raw)?;
@@ -976,6 +952,25 @@ pub(super) async fn dispatch(
         "clipboard_set_file_paths" => ser(Ok::<(), String>(())),
         // history
         "list_sessions" => ser(crate::history::reader::list_sessions(app.state()).await),
+        "get_mobile_composer_options" => {
+            ser(super::mobile_composer::get(app.state(), parse_args(&raw)?).await)
+        }
+        "get_mobile_session_info" => {
+            let request: MobileSessionInfoArgs = parse_args(&raw)?;
+            let db = std::sync::Arc::clone(&app.state::<crate::AppState>().db);
+            ser(tauri::async_runtime::spawn_blocking(move || {
+                crate::history::reader::mobile_session_info_from(&db, &request.engine, request.session_id.as_deref())
+            }).await.map_err(|error| error.to_string())?)
+        }
+        "list_workspace_sessions" => {
+            let request: WorkspaceSessionsArgs = parse_args(&raw)?;
+            let db = std::sync::Arc::clone(&app.state::<crate::AppState>().db);
+            ser(tauri::async_runtime::spawn_blocking(move || {
+                crate::history::reader::workspace_sessions_from(
+                    &db, &request.workspace_path, request.after, request.limit,
+                )
+            }).await.map_err(|error| error.to_string())?)
+        }
         "list_archived_sessions" => {
             ser(crate::history::reader::list_archived_sessions(app.state()).await)
         }
@@ -998,7 +993,8 @@ pub(super) async fn dispatch(
         }
         "load_session_page" => {
             let a: LoadSessionPageArgs = parse_args(&raw)?;
-            ser(crate::history::reader::load_session_page(
+            let revision = a.mobile_history_revision.as_deref().filter(|_| a.before_seq.is_none());
+            let page = crate::history::reader::load_session_page(
                 app.state(),
                 a.engine,
                 a.session_id,
@@ -1006,7 +1002,12 @@ pub(super) async fn dispatch(
                 a.before_seq,
                 a.force_reload,
             )
-            .await)
+            .await?;
+            match (a.mobile_page_bytes, a.mobile_text_bytes) {
+                (Some(budget), _) => ser(super::mobile_history::activity_page(page, budget, revision)),
+                (None, Some(budget)) => ser(super::mobile_history::text_page(page, budget)),
+                (None, None) => ser(Ok::<_, String>(page)),
+            }
         }
         "load_session_image" => {
             let a: LoadSessionImageArgs = parse_args(&raw)?;
@@ -1014,7 +1015,8 @@ pub(super) async fn dispatch(
         }
         "load_remote_session_page" => {
             let a: LoadRemoteSessionPageArgs = parse_args(&raw)?;
-            ser(crate::history::reader::load_remote_session_page(
+            let revision = a.mobile_history_revision.as_deref().filter(|_| a.before_seq.is_none());
+            let page = crate::history::reader::load_remote_session_page(
                 app.state(),
                 a.workspace_path,
                 a.engine,
@@ -1024,7 +1026,12 @@ pub(super) async fn dispatch(
                 a.before_seq,
                 a.force_reload,
             )
-            .await)
+            .await?;
+            match (a.mobile_page_bytes, a.mobile_text_bytes) {
+                (Some(budget), _) => ser(super::mobile_history::activity_page(page, budget, revision)),
+                (None, Some(budget)) => ser(super::mobile_history::text_page(page, budget)),
+                (None, None) => ser(Ok::<_, String>(page)),
+            }
         }
         "read_session_file" => {
             let a: SessionFileArgs = parse_args(&raw)?;
@@ -1669,9 +1676,4 @@ mod tests {
         assert_eq!(merged.analytics_enabled, Some(false));
     }
 
-    #[test]
-    fn remote_sends_never_mount_the_computer_use_driver() {
-        assert_eq!(remote_computer_use(Some(true)), None);
-        assert_eq!(remote_computer_use(None), None);
-    }
 }

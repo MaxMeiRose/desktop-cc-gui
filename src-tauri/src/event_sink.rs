@@ -112,11 +112,16 @@ pub struct EventSink {
     name: &'static str,
     inner: Mutex<Pending>,
     flush_interval: Duration,
+    ordered: Option<Mutex<()>>,
 }
 
 impl EventSink {
     pub fn new(emitter: Arc<dyn Emit>) -> Arc<Self> {
         Self::with_interval(emitter, ENGINE_EVENT_NAME, CHAT_FLUSH_INTERVAL)
+    }
+
+    pub(crate) fn new_ordered(emitter: Arc<dyn Emit>) -> Arc<Self> {
+        Self::with_order(emitter, ENGINE_EVENT_NAME, CHAT_FLUSH_INTERVAL, true)
     }
 
     /// Batched sink emitting under a custom event name (e.g. terminal output).
@@ -129,10 +134,15 @@ impl EventSink {
         name: &'static str,
         flush_interval: Duration,
     ) -> Arc<Self> {
+        Self::with_order(emitter, name, flush_interval, false)
+    }
+
+    fn with_order(emitter: Arc<dyn Emit>, name: &'static str, flush_interval: Duration, ordered: bool) -> Arc<Self> {
         Arc::new(Self {
             emitter,
             name,
             flush_interval,
+            ordered: ordered.then(|| Mutex::new(())),
             inner: Mutex::new(Pending {
                 events: Vec::new(),
                 bytes: 0,
@@ -174,6 +184,7 @@ impl EventSink {
     }
 
     pub fn flush(&self) {
+        let _order = self.ordered.as_ref().map(|lock| lock.lock().unwrap_or_else(|error| error.into_inner()));
         let events: Vec<String> = {
             let mut pending = match self.inner.lock() {
                 Ok(p) => p,

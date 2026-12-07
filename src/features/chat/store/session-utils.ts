@@ -8,6 +8,16 @@ import { EMPTY_SESSION, type SessionState } from "./stream";
 import { sessionKey } from "./persistence";
 import type { ChatStore } from "./types";
 
+const transcriptRows = new WeakSet<Message>();
+
+export function markTranscriptRows(rows: Message[]): void {
+  for (const row of rows) transcriptRows.add(row);
+}
+
+export function isTranscriptRow(row: Message): boolean {
+  return transcriptRows.has(row);
+}
+
 /** Sidebar workspace groups (工作区二级分类), ordered by sortOrder then name. */
 export function sortedWorkspaceGroups(
   groups: WorkspaceGroup[],

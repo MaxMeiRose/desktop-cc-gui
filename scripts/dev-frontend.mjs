@@ -11,18 +11,19 @@
 import { spawn } from "node:child_process";
 
 const isWindows = process.platform === "win32";
+const helperTargets = isWindows ? ["--bin", "ccgui-task-mcp"] : [];
 
 const helper = spawn(
   "cargo",
-  ["build", "--manifest-path", "src-tauri/Cargo.toml", "--bin", "ccgui-computer-use"],
+  ["build", "--manifest-path", "src-tauri/Cargo.toml", "--bin", "ccgui-computer-use", ...helperTargets],
   { stdio: ["ignore", "inherit", "inherit"] },
 );
 helper.on("error", (error) => {
-  console.warn(`[dev] computer-use helper build did not start: ${error.message}`);
+  console.warn(`[dev] desktop helper build did not start: ${error.message}`);
 });
 helper.on("exit", (code, signal) => {
   if (code !== 0 && signal === null) {
-    console.warn(`[dev] computer-use helper build failed (exit ${code}); computer use is unavailable until it builds`);
+    console.warn(`[dev] desktop helper build failed (exit ${code})`);
   }
 });
 

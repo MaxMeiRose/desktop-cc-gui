@@ -1,179 +1,151 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
-import { listenCliUpdateProgress } from "@/lib/events";
-import { ipc, type CliUpdatePlan } from "@/lib/ipc";
+import { useCallback } from "react";
+import { listenCliUpdateProgress, type CliUpdateProgress } from "@/lib/events";
+import { newId } from "@/lib/id";
+import { ipc } from "@/lib/ipc";
 import { launchCliInstallInTerminal } from "./cliInstallTerminal";
-import type { EngineId } from "./providers";
-import { useCliVersionStatus } from "./useCliVersionStatus";
+import { isCliUpdateActive, useCliUpdateState, type CliUpdateFlowState } from "./cli-update-state";
+import { notifyCliConfigChanged, type EngineId } from "./providers";
+import { runCliUpdate, watchCliTerminal } from "./useCliVersionStatus";
 
-/**
- * One-click CLI install/update flow behind the confirm dialog:
- * idle → planning → ready → running → done | error. `begin` asks the
- * backend for the exact execution plan (command preview + manual
- * fallback); `confirm` stamps a runId, subscribes to the streamed
- * `cli://update-progress` events for that run, and drives the shared
- * version store's update (which keeps the header pill on 更新中… and
- * re-probes the version afterwards).
- *
- * Official installer scripts (`plan.terminalCommand`) take the other
- * branch: ready → terminal. The line is typed into the built-in terminal and
- * the version store follows that tab to completion, so the dialog may close
- * while the installer keeps running where the user can see it.
- *
- * The listener only exists while a run is active — idle settings pages
- * pay nothing.
- */
+export type { CliUpdateFlowState } from "./cli-update-state";
 
-export type CliUpdateFlowStatus =
-  | "idle"
-  | "planning"
-  | "ready"
-  /** Opening the terminal tab (up to ~7s): the confirm button stays off. */
-  | "launching"
-  | "running"
-  | "terminal"
-  | "done"
-  | "error";
-
-/** Why a terminal launch did not start (rendered from i18n by the dialog). */
-export type CliUpdateNotice = "no-workspace" | "terminal-unavailable";
-
-export interface CliUpdateLogLine {
-  stream: "stdout" | "stderr";
-  text: string;
-}
-
-/** Older lines are dropped so a chatty installer can't grow memory. */
 const MAX_LOG_LINES = 200;
-
-export interface CliUpdateFlowState {
-  status: CliUpdateFlowStatus;
-  plan: CliUpdatePlan | null;
-  error: string | null;
-  notice: CliUpdateNotice | null;
-  runId: string | null;
-  logs: CliUpdateLogLine[];
-}
-
 const IDLE: CliUpdateFlowState = {
-  status: "idle",
-  plan: null,
-  error: null,
-  notice: null,
-  runId: null,
-  logs: [],
+  status: "idle", plan: null, error: null, notice: null, runId: null, logs: [],
 };
 
 export interface CliUpdateFlow {
   state: CliUpdateFlowState;
-  /** Open the dialog and fetch the execution plan. */
   begin: () => Promise<void>;
-  /** Run the planned command, streaming output into the dialog. */
   confirm: () => Promise<void>;
-  /** Close the dialog (a no-op while a run is active). */
   close: () => void;
 }
 
-export function useCliUpdateFlow(
-  engine: EngineId,
-  callbacks?: { onSuccess?: () => void; onError?: (message: string) => void },
-): CliUpdateFlow {
-  const { update, watchTerminal } = useCliVersionStatus(engine);
-  const [state, setState] = useState<CliUpdateFlowState>(IDLE);
-  const callbacksRef = useRef(callbacks);
-  /** One terminal launch at a time: a second click must not type the
-   *  installer into a second tab. A ref, not state: the click handler's
-   *  closure would still see the old status. */
-  const launchingRef = useRef(false);
-  /** Bumped by close/begin: a launch that settles afterwards must not
-   *  reopen a dialog the user dismissed. */
-  const generationRef = useRef(0);
-  useEffect(() => {
-    callbacksRef.current = callbacks;
+function current(engine: EngineId): CliUpdateFlowState | undefined {
+  return useCliUpdateState.getState().tasks[engine];
+}
+
+function setTask(engine: EngineId, task: CliUpdateFlowState) {
+  useCliUpdateState.setState((state) => ({ tasks: { ...state.tasks, [engine]: task } }));
+}
+
+export function restoreCliUpdate(engine: EngineId): void {
+  if (current(engine)) useCliUpdateState.setState({ dialog: engine });
+}
+
+export function closeCliUpdate(engine: EngineId): void {
+  const { tasks, dialog } = useCliUpdateState.getState();
+  if (isCliUpdateActive(tasks[engine]?.status)) {
+    if (dialog === engine) useCliUpdateState.setState({ dialog: null });
+    return;
+  }
+  const retained = { ...tasks };
+  delete retained[engine];
+  useCliUpdateState.setState({ tasks: retained, dialog: dialog === engine ? null : dialog });
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function beginCliUpdate(engine: EngineId): Promise<void> {
+  const previous = current(engine);
+  if (isCliUpdateActive(previous?.status) || previous?.status === "planning") {
+    restoreCliUpdate(engine);
+    return;
+  }
+  const planning: CliUpdateFlowState = { ...IDLE, status: "planning" };
+  useCliUpdateState.setState((state) => ({
+    tasks: { ...state.tasks, [engine]: planning }, dialog: engine,
+  }));
+  try {
+    const plan = await ipc.cliUpdatePlan(engine);
+    if (current(engine) === planning) setTask(engine, { ...planning, status: "ready", plan });
+  } catch (error) {
+    if (current(engine) !== planning) return;
+    setTask(engine, { ...planning, status: "error", error: errorText(error) });
+  }
+}
+
+function patchRun(engine: EngineId, runId: string, patch: Partial<CliUpdateFlowState>): boolean {
+  const task = current(engine);
+  if (!task || task.runId !== runId || !isCliUpdateActive(task.status)) return false;
+  setTask(engine, { ...task, ...patch });
+  return true;
+}
+
+function recordProgress(engine: EngineId, runId: string, events: CliUpdateProgress[]): void {
+  const task = current(engine);
+  if (task?.status !== "running" || task.runId !== runId) return;
+  const lines = events.flatMap((event) =>
+    event.engine === engine && event.runId === runId
+      && (event.phase === "stdout" || event.phase === "stderr")
+      ? [{ stream: event.phase, text: event.line ?? "" }]
+      : [],
+  );
+  if (lines.length) patchRun(engine, runId, { logs: [...task.logs, ...lines].slice(-MAX_LOG_LINES) });
+}
+
+function finish(engine: EngineId, runId: string, error: string | null): void {
+  const finished = patchRun(engine, runId, { status: error === null ? "done" : "error", error });
+  if (finished && error === null) notifyCliConfigChanged();
+}
+
+function terminalLine(backlog: string): string | undefined {
+  const clean = backlog.slice(-4096)
+    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .split(/[\r\n]/)
+    .map((line) => line.trim());
+  return clean.reverse().find((line) => line.length > 1 && !line.includes("__CCGUI_CLI_DONE__"))?.slice(0, 240);
+}
+
+async function confirm(engine: EngineId): Promise<void> {
+  const task = current(engine);
+  if (!task?.plan?.canRun || (task.status !== "ready" && task.status !== "error")) return;
+  const command = task.plan.terminalCommand;
+  const runId = newId();
+  setTask(engine, {
+    ...task, runId, status: command ? "launching" : "running", logs: [],
+    error: null, notice: null, terminal: undefined, terminalLine: undefined,
   });
-
-  // Subscribe only for the duration of a run; events carry the runId, so a
-  // stale/other-engine run can never leak lines into this dialog.
-  const running = state.status === "running";
-  useEffect(() => {
-    if (!running) return;
-    // subscribeTauriEvent also covers the race where this teardown runs
-    // before the listen promise resolves (late unlistener fires at once).
-    return subscribeTauriEvent(() =>
-      listenCliUpdateProgress((events) => {
-        setState((cur) => {
-          if (cur.runId === null) return cur;
-          let logs = cur.logs;
-          for (const event of events) {
-            if (event.runId !== cur.runId) continue;
-            if (event.phase === "stdout" || event.phase === "stderr") {
-              logs = [...logs, { stream: event.phase, text: event.line ?? "" }];
-            }
-          }
-          if (logs === cur.logs) return cur;
-          if (logs.length > MAX_LOG_LINES) logs = logs.slice(-MAX_LOG_LINES);
-          return { ...cur, logs };
-        });
-      }),
-    );
-  }, [running]);
-
-  const begin = useCallback(async () => {
-    generationRef.current += 1;
-    setState({ ...IDLE, status: "planning" });
+  if (command) {
     try {
-      const plan = await ipc.cliUpdatePlan(engine);
-      setState({ ...IDLE, status: "ready", plan });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setState({ ...IDLE, status: "error", error: message });
-      callbacksRef.current?.onError?.(message);
-    }
-  }, [engine]);
-
-  const confirm = useCallback(async () => {
-    const terminalCommand = state.plan?.terminalCommand;
-    if (terminalCommand) {
-      if (launchingRef.current) return;
-      launchingRef.current = true;
-      const generation = generationRef.current;
-      setState((cur) => ({ ...cur, status: "launching", error: null, notice: null }));
-      try {
-        const launch = await launchCliInstallInTerminal(terminalCommand);
-        // The installer runs in its tab either way: follow it to completion
-        // even if the dialog was closed meanwhile.
-        if (launch.ok) watchTerminal(launch.terminalId);
-        if (generation !== generationRef.current) return;
-        if (!launch.ok) {
-          setState((cur) => ({ ...cur, status: "error", notice: launch.reason }));
-          return;
-        }
-        setState((cur) => ({ ...cur, status: "terminal" }));
-      } finally {
-        launchingRef.current = false;
+      const launch = await launchCliInstallInTerminal(command);
+      if (!launch.ok) {
+        patchRun(engine, runId, { status: "error", notice: launch.reason });
+        return;
       }
-      return;
+      const { terminalId, workspacePath } = launch;
+      patchRun(engine, runId, { status: "terminal", terminal: { terminalId, workspacePath } });
+      void watchCliTerminal(engine, terminalId, (backlog) => {
+        const line = terminalLine(backlog);
+        if (current(engine)?.terminalLine !== line) patchRun(engine, runId, { terminalLine: line });
+      }).then((error) => finish(engine, runId, error));
+    } catch (error) {
+      finish(engine, runId, errorText(error));
     }
-    const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    setState((cur) => ({ ...cur, status: "running", runId, logs: [], error: null, notice: null }));
-    try {
-      await update(runId);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setState((cur) => (cur.runId === runId ? { ...cur, status: "error", error: message } : cur));
-      callbacksRef.current?.onError?.(message);
-      return;
-    }
-    setState((cur) => (cur.runId === runId ? { ...cur, status: "done" } : cur));
-    callbacksRef.current?.onSuccess?.();
-  }, [engine, update, watchTerminal, state.plan]);
+    return;
+  }
 
-  const close = useCallback(() => {
-    // Only terminal launches read the generation; an in-app npm run keeps
-    // its dialog (closing is a no-op while it runs).
-    generationRef.current += 1;
-    setState((cur) => (cur.status === "running" ? cur : IDLE));
-  }, []);
+  let unlisten: (() => void) | undefined;
+  try {
+    unlisten = await listenCliUpdateProgress((events) => recordProgress(engine, runId, events))
+      .catch(() => undefined);
+    await runCliUpdate(engine, runId);
+    finish(engine, runId, null);
+  } catch (error) {
+    finish(engine, runId, errorText(error));
+  } finally {
+    unlisten?.();
+  }
+}
 
-  return { state, begin, confirm, close };
+export function useCliUpdateFlow(engine: EngineId): CliUpdateFlow {
+  const state = useCliUpdateState((value) => value.tasks[engine] ?? IDLE);
+  return {
+    state,
+    begin: useCallback(() => beginCliUpdate(engine), [engine]),
+    confirm: useCallback(() => confirm(engine), [engine]),
+    close: useCallback(() => closeCliUpdate(engine), [engine]),
+  };
 }

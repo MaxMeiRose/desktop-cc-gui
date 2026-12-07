@@ -532,7 +532,14 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
   // 1. Check if it is an edit tool with diffable args
   if (isEditTool(toolName)) {
     const preview = diffPreviewOf(args, path);
-    if (preview) return <FileDiffViewer preview={preview} />;
+    if (preview) {
+      return (
+        <>
+          <FileDiffViewer preview={preview} />
+          {result != null && <GenericToolViewer result={result} />}
+        </>
+      );
+    }
   }
 
   // 2. Check if it is a bash/terminal command

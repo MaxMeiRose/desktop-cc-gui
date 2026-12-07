@@ -23,6 +23,7 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  liveHistoryPending?: boolean;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -464,28 +465,32 @@ export function appendToolMessages<T extends BySessionSlice>(
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
+    const appendRow = ({ text, path, todos, args, result, toolCallId }: ToolMessageInput) => {
+      const message: Message = {
+        role: "tool",
+        text,
+        path: path ?? null,
+        ts: new Date().toISOString(),
+        seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
+        ...(toolCallId ? { toolCallId } : {}),
+        ...(todos ? { todos } : {}),
+        ...(args !== undefined ? { args } : {}),
+        ...(result !== undefined ? { result } : {}),
+      };
+      writable();
+      indexMessage(message, messages.length);
+      messages.push(message);
+    };
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, toolCallId } = tool;
       if (!patch) {
-        const message: Message = {
-          role: "tool",
-          text,
-          path: path ?? null,
-          ts: new Date().toISOString(),
-          seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
-          ...(toolCallId ? { toolCallId } : {}),
-          ...(todos ? { todos } : {}),
-          ...(args !== undefined ? { args } : {}),
-          ...(result !== undefined ? { result } : {}),
-        };
-        writable();
-        indexMessage(message, messages.length);
-        messages.push(message);
+        appendRow(tool);
         continue;
       }
       let target = -1;
-      if (toolCallId) target = callRows.get(toolCallId) ?? -1;
-      if (target < 0 && result !== undefined) {
+      if (toolCallId) {
+        target = callRows.get(toolCallId) ?? -1;
+      } else if (result !== undefined) {
         const cached = resultTargets.get(text);
         target = cached?.index ?? -1;
         for (let offset = toolIndices.length - 1; offset >= (cached?.scanned ?? 0); offset--) {
@@ -496,7 +501,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           }
         }
         resultTargets.set(text, { scanned: toolIndices.length, index: target });
-      } else if (target < 0) {
+      } else {
         const queue = emptyTools.get(text);
         if (queue) {
           while (queue.cursor < queue.indices.length && messages[queue.indices[queue.cursor]].args != null) {
@@ -505,7 +510,10 @@ export function appendToolMessages<T extends BySessionSlice>(
           target = queue.indices[queue.cursor] ?? -1;
         }
       }
-      if (target < 0) continue;
+      if (target < 0) {
+        if (result !== undefined) appendRow(tool);
+        continue;
+      }
       for (const index of indicesBySeq.get(messages[target].seq)!) {
         const message = messages[index];
         const patchFields = result !== undefined

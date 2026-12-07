@@ -49,6 +49,7 @@ describe("CLI install in the built-in terminal", () => {
     await expect(launchCliInstallInTerminal(LINE)).resolves.toEqual({
       ok: true,
       terminalId: "install-tab",
+      workspacePath: "/project",
     });
     expect(mocks.openDedicatedTerminalTab).toHaveBeenCalledWith("/project");
     expect(mocks.terminalWrite).toHaveBeenCalledWith("install-tab", `${LINE}\r`);

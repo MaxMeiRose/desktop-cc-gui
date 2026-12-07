@@ -7,6 +7,7 @@ import PluginPageHost from "@/features/plugins/manager/PluginPageHost";
 import { PluginOverlayHost } from "@/features/plugins/runtime/overlay-host";
 import { bindSystemThemeSync, bindThemeChangePersistence } from "@/features/settings/theme";
 import { UpdateToast } from "@/features/update/UpdateToast";
+import { CliUpdateDialogHost, CliUpdateTaskDock } from "@/features/settings/CliUpdateTaskHost";
 import { useUpdateStore } from "@/features/update/store";
 import { announceReleaseAfterUpgrade } from "@/features/update/upgrade-announcement";
 import { CredentialConsentDialogHost, GrantAccessDialogHost } from "@/components/dialogs";
@@ -136,8 +137,12 @@ function MainApp() {
         </Routes>
         {/* Non-modal plugin viewport mounts, independent of the route. */}
         <PluginOverlayHost />
+        <div className="pointer-events-none fixed right-4 bottom-4 z-105 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 has-[>ul]:bottom-28">
+          <UpdateToast />
+          <CliUpdateTaskDock />
+        </div>
+        <CliUpdateDialogHost />
       </HashRouter>
-      <UpdateToast />
       <GrantAccessDialogHost />
       <CredentialConsentDialogHost />
       <McpProbeConfirmHost />
